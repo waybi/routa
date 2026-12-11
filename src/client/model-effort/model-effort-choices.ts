@@ -9,9 +9,9 @@
 
 import {
   MODEL_CONFIG_ID,
-  REASONING_EFFORT_CONFIG_ID,
   extractConfigOptions,
   findOption,
+  findReasoningEffortOption,
   flattenOptionValues,
   parseModelValue,
 } from "@/core/acp/config-options";
@@ -152,7 +152,9 @@ export function parseModelEffortChoices(
 
   const reasoningEfforts: ModelEffortChoice[] = [];
   const seenEfforts = new Set<string>();
-  for (const entry of flattenOptionValues(findOption(options, REASONING_EFFORT_CONFIG_ID))) {
+  // The effort select is advertised as `reasoning_effort` by DSH and `effort`
+  // by opencode; resolve it by alias so a live session keeps all its levels.
+  for (const entry of flattenOptionValues(findReasoningEffortOption(options))) {
     // "" is the agent's own "provider default"; the "follow default" item covers it.
     if (!entry.value || seenEfforts.has(entry.value)) continue;
     seenEfforts.add(entry.value);

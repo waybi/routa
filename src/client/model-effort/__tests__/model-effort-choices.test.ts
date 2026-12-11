@@ -35,6 +35,24 @@ describe("parseModelEffortChoices groups and raw values", () => {
       { value: "high", label: "high" },
     ]);
   });
+
+  it("reads the opencode `effort` alias instead of only `reasoning_effort`", () => {
+    const opencode = {
+      configOptions: [
+        { id: "model", options: [{ value: "opencode-go/muse-ember-1.1-free", name: "Muse Ember 1.1 Free" }] },
+        { id: "effort", currentValue: "high", options: [
+          { value: "minimal", name: "Minimal" },
+          { value: "high", name: "High" },
+          { value: "xhigh", name: "Xhigh" },
+        ] },
+      ],
+    };
+    expect(parseModelEffortChoices(opencode).reasoningEfforts).toEqual([
+      { value: "minimal", label: "Minimal" },
+      { value: "high", label: "High" },
+      { value: "xhigh", label: "Xhigh" },
+    ]);
+  });
 });
 
 describe("findChoiceLabel", () => {

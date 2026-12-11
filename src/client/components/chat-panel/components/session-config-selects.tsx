@@ -14,8 +14,8 @@
 import { useMemo } from "react";
 import {
   MODEL_CONFIG_ID,
-  REASONING_EFFORT_CONFIG_ID,
   findOption,
+  findReasoningEffortOption,
   flattenOptionValues,
   parseModelValue,
   summarizeConfigOptions,
@@ -44,7 +44,7 @@ export function hasSessionConfigPicker({
   fallbackModel,
 }: Pick<SessionConfigSelectsProps, "configOptions" | "unavailable" | "fallbackModel">): boolean {
   const options = configOptions ?? undefined;
-  const hasOptions = Boolean(findOption(options, MODEL_CONFIG_ID) || findOption(options, REASONING_EFFORT_CONFIG_ID));
+  const hasOptions = Boolean(findOption(options, MODEL_CONFIG_ID) || findReasoningEffortOption(options));
   return hasOptions || Boolean(unavailable && fallbackModel);
 }
 
@@ -71,7 +71,7 @@ export function SessionConfigSelects({
 
   if (!hasSessionConfigPicker({ configOptions, unavailable, fallbackModel })) return null;
 
-  const effortOption = findOption(options, REASONING_EFFORT_CONFIG_ID);
+  const effortOption = findReasoningEffortOption(options);
   const summary = summarizeConfigOptions(options);
   // "" is a real value (provider default effort); never coerce it with `||`.
   const effort = summary.reasoningEffort ?? "";
@@ -79,7 +79,8 @@ export function SessionConfigSelects({
 
   const handleChange = async (next: { model: string; reasoningEffort: string }) => {
     if (next.model && next.model !== model) await onChange(MODEL_CONFIG_ID, next.model);
-    if (effortOption && next.reasoningEffort !== effort) await onChange(REASONING_EFFORT_CONFIG_ID, next.reasoningEffort);
+    // Send the id the agent actually advertised (`effort` on opencode).
+    if (effortOption && next.reasoningEffort !== effort) await onChange(effortOption.id, next.reasoningEffort);
   };
 
   return (
