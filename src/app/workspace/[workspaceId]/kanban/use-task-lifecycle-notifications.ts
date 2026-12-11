@@ -81,9 +81,14 @@ export function useTaskLifecycleNotifications({
    * rebuild from server truth. Those frames are history, not news: re-toasting
    * a failure the user already saw (and dismissed) turns every reload into the
    * same wall of "执行失败". Compare the frame timestamp with this mount time
-   * and keep history in the bell only.
+   * and keep history in the bell only. 0 means "not stamped yet"; the mount
+   * effect below (or the first frame, if one beats it) stamps it.
    */
-  const mountedAtRef = useRef<number>(typeof Date === "undefined" ? 0 : Date.now());
+  const mountedAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (mountedAtRef.current === 0) mountedAtRef.current = Date.now();
+  }, []);
 
   useEffect(() => {
     onOpenTaskRef.current = onOpenTask;
@@ -126,6 +131,7 @@ export function useTaskLifecycleNotifications({
       onOpenTaskRef.current?.(event.taskId);
     };
 
+    if (mountedAtRef.current === 0) mountedAtRef.current = Date.now();
     const eventAt = event.timestamp ? Date.parse(event.timestamp) : Number.NaN;
     const replayedFromHistory =
       Number.isFinite(eventAt) && eventAt < mountedAtRef.current - REPLAY_TOLERANCE_MS;
