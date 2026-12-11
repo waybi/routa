@@ -2,8 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 
 import {
   MODEL_CONFIG_ID,
-  REASONING_EFFORT_CONFIG_ID,
   findOption,
+  findReasoningEffortOption,
   flattenOptionValues,
   parseModelValue,
   type AcpConfigOption,
@@ -80,7 +80,7 @@ function collectModelChoices(options: AcpConfigOption[]): ProbeModelChoice[] {
 function collectReasoningEfforts(options: AcpConfigOption[]): Array<{ value: string; label: string }> {
   const efforts: Array<{ value: string; label: string }> = [];
   const seen = new Set<string>();
-  for (const entry of flattenOptionValues(findOption(options, REASONING_EFFORT_CONFIG_ID))) {
+  for (const entry of flattenOptionValues(findReasoningEffortOption(options))) {
     // "" is the agent's own "provider default"; the picker's "follow default" covers it.
     if (!entry.value || seen.has(entry.value)) continue;
     seen.add(entry.value);

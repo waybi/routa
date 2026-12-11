@@ -55,6 +55,11 @@ function readStored(): StoredNotification[] {
   return JSON.parse(window.localStorage.getItem("routa_notifications") ?? "[]") as StoredNotification[];
 }
 
+/** Live-frame timestamps: monotonically newer offsets from now. */
+function fresh(offsetMs = 0): string {
+  return new Date(Date.now() + offsetMs).toISOString();
+}
+
 function lifecycle(overrides: Partial<KanbanTaskLifecyclePayload> = {}): KanbanTaskLifecyclePayload {
   return {
     type: "kanban:task-lifecycle",
@@ -64,7 +69,9 @@ function lifecycle(overrides: Partial<KanbanTaskLifecyclePayload> = {}): KanbanT
     sessionId: "session-1",
     phase: "completed",
     columnId: "dev",
-    timestamp: "2026-01-01T00:00:00.000Z",
+    // Live frames carry the moment the server emitted them. A fresh-load
+    // replay hands back older timestamps; see the replay test below.
+    timestamp: new Date().toISOString(),
     ...overrides,
   };
 }
@@ -96,6 +103,23 @@ describe("useTaskLifecycleNotifications", () => {
     const toast = await screen.findByTestId("toast-error");
     expect(toast.textContent).toContain("Ship the thing");
     expect(toast.textContent).toContain("provider exploded");
+  });
+
+  it("keeps a replayed history frame in the bell without re-toasting it", async () => {
+    const getHandler = renderChain();
+
+    // A fresh page load replays up to one hour of stored frames. An old
+    // failure must not pop a toast again on every reload.
+    act(() => getHandler()(lifecycle({
+      phase: "failed",
+      timestamp: new Date(Date.now() - 20 * 60_000).toISOString(),
+      lastMessagePreview: "spawn failed hours ago",
+    })));
+
+    await waitFor(() => {
+      expect(readStored()).toHaveLength(1);
+    });
+    expect(screen.queryByTestId("toast-error")).toBeNull();
   });
 
   it("records the event in the notification bell so it survives a tab switch", async () => {
@@ -171,9 +195,9 @@ describe("useTaskLifecycleNotifications", () => {
       vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
       const getHandler = renderChain();
 
-      act(() => getHandler()(lifecycle({ phase, timestamp: "t1" })));
-      act(() => getHandler()(lifecycle({ phase, timestamp: "t2" })));
-      act(() => getHandler()(lifecycle({ phase, timestamp: "t3" })));
+      act(() => getHandler()(lifecycle({ phase, timestamp: fresh(1) })));
+      act(() => getHandler()(lifecycle({ phase, timestamp: fresh(2) })));
+      act(() => getHandler()(lifecycle({ phase, timestamp: fresh(3) })));
 
       await waitFor(() => {
         expect(screen.queryByTestId("toast-viewport")).toBeNull();
@@ -191,8 +215,10 @@ describe("useTaskLifecycleNotifications", () => {
   ] as const)("AC2: a %s frame yields one toast and one bell entry", async (phase, toastId) => {
     const getHandler = renderChain();
 
-    act(() => getHandler()(lifecycle({ phase })));
-    act(() => getHandler()(lifecycle({ phase })));
+    // Same frame twice (an SSE reconnect replays it verbatim, timestamp and all).
+    const frame = lifecycle({ phase });
+    act(() => getHandler()(frame));
+    act(() => getHandler()(frame));
 
     await waitFor(() => {
       expect(screen.getAllByTestId(toastId)).toHaveLength(1);
@@ -205,9 +231,9 @@ describe("useTaskLifecycleNotifications", () => {
   it("AC3: keeps only the newest entry per card, first and unread", async () => {
     const getHandler = renderChain();
 
-    act(() => getHandler()(lifecycle({ phase: "failed", timestamp: "2026-01-01T00:00:00.000Z" })));
-    act(() => getHandler()(lifecycle({ taskId: "task-2", taskTitle: "Other card", timestamp: "2026-01-01T00:00:01.000Z" })));
-    act(() => getHandler()(lifecycle({ phase: "completed", timestamp: "2026-01-01T00:00:02.000Z" })));
+    act(() => getHandler()(lifecycle({ phase: "failed", timestamp: fresh(0) })));
+    act(() => getHandler()(lifecycle({ taskId: "task-2", taskTitle: "Other card", timestamp: fresh(1) })));
+    act(() => getHandler()(lifecycle({ phase: "completed", timestamp: fresh(2) })));
 
     await waitFor(() => {
       const stored = readStored();
@@ -297,9 +323,10 @@ describe("useTaskLifecycleNotifications", () => {
   it("does not notify twice for a replayed frame", async () => {
     const getHandler = renderChain();
 
-    act(() => getHandler()(lifecycle()));
-    // SSE reconnects replay recent frames.
-    act(() => getHandler()(lifecycle()));
+    // SSE reconnects replay recent frames verbatim, timestamp included.
+    const frame = lifecycle();
+    act(() => getHandler()(frame));
+    act(() => getHandler()(frame));
 
     await waitFor(() => {
       expect(screen.getAllByTestId("toast-success")).toHaveLength(1);

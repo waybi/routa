@@ -10,6 +10,12 @@
 
 export const MODEL_CONFIG_ID = "model";
 export const REASONING_EFFORT_CONFIG_ID = "reasoning_effort";
+/**
+ * Agents disagree on this option's id: DSH advertises `reasoning_effort`,
+ * opencode (v2.5.x ACP) advertises the same select as `effort`. Look it up by
+ * alias so a provider is not silently treated as "has no reasoning levels".
+ */
+export const REASONING_EFFORT_CONFIG_IDS = ["reasoning_effort", "effort"] as const;
 
 /** Raised when a config operation targets a session without a live ACP process. */
 export class SessionProcessNotFoundError extends Error {
@@ -83,6 +89,17 @@ export function findOption(
   return options?.find((option) => option.id === id);
 }
 
+/** Resolve the reasoning-effort select by any known agent-side id alias. */
+export function findReasoningEffortOption(
+  options: AcpConfigOption[] | undefined,
+): AcpConfigOption | undefined {
+  for (const id of REASONING_EFFORT_CONFIG_IDS) {
+    const found = findOption(options, id);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 function isGroup(entry: AcpConfigSelectValue | AcpConfigSelectGroup): entry is AcpConfigSelectGroup {
   return Array.isArray((entry as AcpConfigSelectGroup).options);
 }
@@ -153,7 +170,7 @@ export function summarizeConfigOptions(options: AcpConfigOption[] | undefined): 
   const model = findOption(options, MODEL_CONFIG_ID);
   const parsed = parseModelValue(model?.currentValue);
   if (parsed) summary.model = parsed.model;
-  const effort = findOption(options, REASONING_EFFORT_CONFIG_ID);
+  const effort = findReasoningEffortOption(options);
   if (effort && typeof effort.currentValue === "string") summary.reasoningEffort = effort.currentValue;
   return summary;
 }

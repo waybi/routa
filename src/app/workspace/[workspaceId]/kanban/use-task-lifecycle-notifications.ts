@@ -31,6 +31,13 @@ const NOTIFIED_PHASES: ReadonlySet<LifecyclePhase> = new Set<LifecyclePhase>([
   "failed",
 ]);
 
+/**
+ * How far behind the mount time a lifecycle frame may be and still count as
+ * live. Covers clock skew and a frame that lands right after a reload; a frame
+ * older than this came from the fresh-load replay window and stays bell-only.
+ */
+const REPLAY_TOLERANCE_MS = 15_000;
+
 function formatTitle(template: string, taskTitle: string): string {
   return template.replace("{title}", taskTitle);
 }
@@ -69,6 +76,14 @@ export function useTaskLifecycleNotifications({
   const onOpenTaskRef = useRef(onOpenTask);
   // Reconnects replay recent frames; dedupe so one completion notifies once.
   const seenEventKeysRef = useRef<Set<string>>(new Set());
+  /**
+   * A fresh page load replays up to one hour of stored frames so the bell can
+   * rebuild from server truth. Those frames are history, not news: re-toasting
+   * a failure the user already saw (and dismissed) turns every reload into the
+   * same wall of "执行失败". Compare the frame timestamp with this mount time
+   * and keep history in the bell only.
+   */
+  const mountedAtRef = useRef<number>(typeof Date === "undefined" ? 0 : Date.now());
 
   useEffect(() => {
     onOpenTaskRef.current = onOpenTask;
@@ -111,11 +126,19 @@ export function useTaskLifecycleNotifications({
       onOpenTaskRef.current?.(event.taskId);
     };
 
+    const eventAt = event.timestamp ? Date.parse(event.timestamp) : Number.NaN;
+    const replayedFromHistory =
+      Number.isFinite(eventAt) && eventAt < mountedAtRef.current - REPLAY_TOLERANCE_MS;
+
     if (event.phase === "failed") {
-      toast.error(title, { description, action: { label: t.feedback.openCard, onClick: openTask } });
+      if (!replayedFromHistory) {
+        toast.error(title, { description, action: { label: t.feedback.openCard, onClick: openTask } });
+      }
     } else if (event.phase === "completed") {
-      toast.success(title, { description, action: { label: t.feedback.openCard, onClick: openTask } });
-    } else {
+      if (!replayedFromHistory) {
+        toast.success(title, { description, action: { label: t.feedback.openCard, onClick: openTask } });
+      }
+    } else if (!replayedFromHistory) {
       toast.info(title, { description, action: { label: t.feedback.openCard, onClick: openTask } });
     }
 
@@ -133,7 +156,8 @@ export function useTaskLifecycleNotifications({
     });
 
     if (
-      typeof document !== "undefined"
+      !replayedFromHistory
+      && typeof document !== "undefined"
       && document.visibilityState === "hidden"
       && typeof window !== "undefined"
       && "Notification" in window

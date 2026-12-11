@@ -12,6 +12,7 @@ import {
   MODEL_CONFIG_ID,
   REASONING_EFFORT_CONFIG_ID,
   findOption,
+  findReasoningEffortOption,
   parseModelValue,
   resolveModelValue,
   summarizeConfigOptions,
@@ -76,14 +77,14 @@ export async function applySessionConfig(
 
   const requestedEffort = requested.reasoningEffort;
   if (typeof requestedEffort === "string") {
-    const effortOption = findOption(options, REASONING_EFFORT_CONFIG_ID);
+    const effortOption = findReasoningEffortOption(options);
     if (!effortOption) {
       if (requestedEffort !== "") {
         warn(`agent does not declare a "${REASONING_EFFORT_CONFIG_ID}" option; skipping reasoning effort`);
       }
     } else if (effortOption.currentValue !== requestedEffort) {
       try {
-        options = await target.setConfigOption(sessionId, REASONING_EFFORT_CONFIG_ID, requestedEffort);
+        options = await target.setConfigOption(sessionId, effortOption.id, requestedEffort);
       } catch (error) {
         warn(`set reasoning effort failed: ${error instanceof Error ? error.message : String(error)}`);
       }
