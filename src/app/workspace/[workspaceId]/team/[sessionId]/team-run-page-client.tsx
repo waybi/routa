@@ -1308,7 +1308,7 @@ export function TeamRunPageClient() {
                 path: codebase.repoPath,
                 branch: codebase.branch,
               }))}
-              onFetchModels={acp.listProviderModels}
+              hideModelPicker
               agentRole={session?.role}
               placeholder={showRunLoadingState ? t.team.loadingTeamRun : undefined}
             />

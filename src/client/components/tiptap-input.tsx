@@ -34,8 +34,10 @@ import type { SkillSummary } from "../skill-client";
 import { RepoPicker, type RepoSelection } from "./repo-picker";
 import type { FileMatch } from "../hooks/use-file-search";
 import { AcpProviderDropdown } from "./acp-provider-dropdown";
+import { ModelEffortPicker } from "./model-effort-picker";
+import { useModelEffortChoices } from "../model-effort/use-model-effort-choices";
 import { useTranslation } from "@/i18n";
-import { ChevronDown, Zap, Monitor, Square, ArrowRight } from "lucide-react";
+import { Zap, Square, ArrowRight } from "lucide-react";
 
 
 const lowlight = createLowlight(common);
@@ -520,10 +522,12 @@ interface TiptapInputProps {
   agentRole?: string;
   /** Usage info from last completion to display in the input area */
   usageInfo?: UsageInfo | null;
-  /** Fetch available models for a provider (returns model IDs like "anthropic/claude-3-5-sonnet") */
-  onFetchModels?: (provider: string) => Promise<string[]>;
-  /** Hide the legacy opencode/gemini model picker (the session exposes its own model config option). */
-  hideLegacyModelPicker?: boolean;
+  /**
+   * Hide the built-in model · effort capsule. Set by a composer that renders
+   * its own `ModelEffortPicker` in `beforeProviderSlot` (home, team launch) or
+   * whose live session already exposes the agent's config options.
+   */
+  hideModelPicker?: boolean;
   /** When set, programmatically inserts this skill mention into the editor */
   pendingSkill?: string | null;
   /** Called after pendingSkill has been inserted so the parent can clear it */
@@ -559,8 +563,7 @@ export function TiptapInput({
   additionalRepos,
   repoPathDisplay = "hidden",
   usageInfo,
-  onFetchModels,
-  hideLegacyModelPicker = false,
+  hideModelPicker = false,
   pendingSkill,
   onSkillInserted,
   prefillText,
@@ -588,15 +591,13 @@ export function TiptapInput({
   // locale change (SSR renders English first) still reaches the editor.
   const composerPlaceholderRef = useRef(composerPlaceholder);
 
-  // Model selector state
+  // Model · effort selection for the next session this composer creates.
+  // Choices come from the shared catalog hook (same source as the kanban
+  // pickers), so every composer offers the agent's models AND effort tiers.
   const [selectedModel, setSelectedModel] = useState<string>("");
-  const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
-  const [availableModels, setAvailableModels] = useState<string[]>([]);
-  const [modelLoading, setModelLoading] = useState(false);
-  const modelDropdownRef = useRef<HTMLDivElement>(null);
-  const modelBtnRef = useRef<HTMLButtonElement>(null);
-  const [modelDropdownPos, setModelDropdownPos] = useState<{ left: number; bottom?: number; top?: number; maxHeight: number } | null>(null);
-  const [modelFilter, setModelFilter] = useState("");
+  const [selectedEffort, setSelectedEffort] = useState<string>("");
+  const modelEffortChoicesByProvider = useModelEffortChoices(selectedProvider ? [selectedProvider] : []);
+  const modelEffortChoices = selectedProvider ? modelEffortChoicesByProvider[selectedProvider] : undefined;
   const editorClass = isHero
     ? "tiptap-chat-input outline-none min-h-[120px] max-h-[360px] overflow-y-auto text-base leading-8 text-primary"
     : "tiptap-chat-input outline-none min-h-[60px] max-h-[240px] overflow-y-auto text-sm text-primary";
@@ -610,9 +611,6 @@ export function TiptapInput({
   const toolbarClass = isHero
     ? "mt-2.5 flex min-w-0 items-center gap-2.5 overflow-visible"
     : "mt-1.5 -mb-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5";
-  const modelButtonClass = isHero
-    ? "flex items-center gap-2 rounded-lg border border-default px-3 py-1.5 text-sm transition-colors hover:bg-accent-subtle"
-    : "flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-default hover:bg-hover text-xs transition-colors";
   const sendButtonClass = isHero
     ? "shrink-0 flex h-11 w-11 items-center justify-center rounded-[18px] bg-accent text-on-accent shadow-[0_12px_26px_-14px_rgba(37,99,235,0.75)] transition-all hover:opacity-90 hover:shadow-[0_16px_30px_-16px_rgba(37,99,235,0.85)] disabled:opacity-40 disabled:cursor-not-allowed"
     : "ml-auto shrink-0 w-7 h-7 flex items-center justify-center rounded-lg bg-accent hover:opacity-90 text-on-accent transition-colors disabled:opacity-40 disabled:cursor-not-allowed";
@@ -960,32 +958,20 @@ export function TiptapInput({
       mode,
       files: files.length > 0 ? files : undefined,
       model: selectedModel || undefined,
+      reasoningEffort: selectedEffort || undefined,
     });
     editor.commands.clearContent();
-  }, [editor, onSend, disabled, loading, repoSelection, providers, selectedProvider, claudeMode, opencodeMode, sessions, agentRole, selectedModel, mergedSkillItems]);
+  }, [editor, onSend, disabled, loading, repoSelection, providers, selectedProvider, claudeMode, opencodeMode, sessions, agentRole, selectedModel, selectedEffort, mergedSkillItems]);
 
   // Keep ref updated so EnterToSend and external send button always call latest
   useEffect(() => {
     handleSendRef.current = handleSend;
   }, [handleSend]);
 
-  // Close model dropdown on click outside
-  useEffect(() => {
-    if (!modelDropdownOpen) return;
-    const handler = (e: MouseEvent) => {
-      if (modelDropdownRef.current && !modelDropdownRef.current.contains(e.target as Node)) {
-        setModelDropdownOpen(false);
-        setModelFilter("");
-      }
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [modelDropdownOpen]);
-
-  // Reset model when provider changes (model IDs are provider-specific)
+  // Reset model and effort when provider changes (their ids are provider-specific)
   useEffect(() => {
     setSelectedModel("");
-    setAvailableModels([]);
+    setSelectedEffort("");
   }, [selectedProvider]);
 
   useEffect(() => {
@@ -1023,104 +1009,33 @@ export function TiptapInput({
             />
           </div>
 
-          {/* Model selector — shown for providers that support model listing */}
-          {onFetchModels && !hideLegacyModelPicker && (selectedProvider === "opencode" || selectedProvider === "gemini") && (
-            <div ref={modelDropdownRef}>
-              <button
-                ref={modelBtnRef}
-                type="button"
-                onClick={async () => {
-                  if (!modelDropdownOpen && modelBtnRef.current) {
-                    const rect = modelBtnRef.current.getBoundingClientRect();
-                    const spaceAbove = rect.top - 8;
-                    const spaceBelow = window.innerHeight - rect.bottom - 8;
-                    if (spaceAbove >= spaceBelow) {
-                      // open upward, cap height to available space
-                      setModelDropdownPos({ left: rect.left, bottom: window.innerHeight - rect.top + 4, maxHeight: Math.min(spaceAbove, 280) });
-                    } else {
-                      // open downward
-                      setModelDropdownPos({ left: rect.left, top: rect.bottom + 4, maxHeight: Math.min(spaceBelow, 280) });
-                    }
-                  }
-                  if (!modelDropdownOpen && availableModels.length === 0) {
-                    setModelLoading(true);
-                    const models = await onFetchModels(selectedProvider);
-                    setAvailableModels(models);
-                    setModelLoading(false);
-                  }
-                  setModelDropdownOpen((v) => !v);
-                  setModelFilter("");
+          {/* Model · reasoning effort — one capsule for every provider; choices
+              come from the shared catalog so tiers are always offered. */}
+          {!hideModelPicker && selectedProvider ? (
+            <div className="shrink-0">
+              <ModelEffortPicker
+                choices={modelEffortChoices}
+                model={selectedModel}
+                reasoningEffort={selectedEffort}
+                onChange={(next) => {
+                  setSelectedModel(next.model);
+                  setSelectedEffort(next.reasoningEffort);
                 }}
-                className={modelButtonClass}
-                title={t.chatPanel.selectModel}
-              >
-                <Monitor className="w-3 h-3 text-secondary shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}/>
-                <span className={`font-medium truncate ${isHero ? "max-w-[180px] text-primary" : "max-w-[140px] text-primary"}`}>
-                  {selectedModel ? selectedModel.split("/").pop() : t.chatPanel.defaultModel}
-                </span>
-                {modelLoading
-                  ? <span className="w-3 h-3 border border-default border-t-transparent rounded-full animate-spin" />
-                  : <ChevronDown className={`w-3 h-3 text-secondary transition-transform ${modelDropdownOpen ? "rotate-180" : ""}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}/>
-                }
-              </button>
-
-              {modelDropdownOpen && modelDropdownPos && (
-                <div
-                  className="fixed w-72 rounded-lg border border-default bg-surface shadow-xl z-[9999] flex flex-col"
-                  style={{ left: modelDropdownPos.left, bottom: modelDropdownPos.bottom, top: modelDropdownPos.top, maxHeight: `${modelDropdownPos.maxHeight}px` }}
-                >
-                  {/* Search */}
-                  <div className="p-2 border-b border-default">
-                    <input
-                      autoFocus
-                      type="text"
-                      value={modelFilter}
-                      onChange={(e) => setModelFilter(e.target.value)}
-                      placeholder={t.chatPanel.filterModels}
-                      className="w-full px-2 py-1 text-xs rounded border border-default bg-transparent outline-none focus:ring-1 focus:ring-accent text-primary"
-                    />
-                  </div>
-                  <div className="overflow-y-auto flex-1">
-                    {/* Default option */}
-                    <button
-                      type="button"
-                      onClick={() => { setSelectedModel(""); setModelDropdownOpen(false); }}
-                      className={`w-full text-left px-3 py-1.5 text-xs transition-colors ${
-                        !selectedModel
-                          ? "bg-accent-subtle text-accent"
-                          : "hover:bg-hover text-primary"
-                      }`}
-                    >
-                      <span className="font-medium">{t.chatPanel.defaultModel}</span>
-                    </button>
-                    {availableModels
-                      .filter((m) => !modelFilter || m.toLowerCase().includes(modelFilter.toLowerCase()))
-                      .map((m) => (
-                        <button
-                          key={m}
-                          type="button"
-                          onClick={() => { setSelectedModel(m); setModelDropdownOpen(false); setModelFilter(""); }}
-                          className={`w-full text-left px-3 py-1.5 text-xs transition-colors flex items-center gap-2 ${
-                            m === selectedModel
-                              ? "bg-accent-subtle text-accent"
-                              : "hover:bg-hover text-primary"
-                          }`}
-                        >
-                          <span className="text-secondary font-mono text-[10px] shrink-0">
-                            {m.split("/")[0]}
-                          </span>
-                          <span className="font-medium truncate">{m.split("/").slice(1).join("/") || m}</span>
-                        </button>
-                      ))
-                    }
-                    {availableModels.length === 0 && !modelLoading && (
-                      <div className="px-3 py-3 text-xs text-secondary text-center">{t.chatPanel.noModelsFound}</div>
-                    )}
-                  </div>
-                </div>
-              )}
+                disabled={disabled}
+                disabledReason={modelEffortChoices?.error
+                  ? `${t.chat.sessionConfig.unknownModel}: ${modelEffortChoices.error}`
+                  : undefined}
+                emptyLabel={t.chat.sessionConfig.defaultModel}
+                effortEmptyLabel={t.chat.sessionConfig.defaultEffort}
+                ariaLabel={`${t.chat.sessionConfig.model} / ${t.chat.sessionConfig.reasoningEffort}`}
+                searchable={{
+                  placeholder: t.chatPanel.filterModels,
+                  noMatch: t.chatPanel.noModelsFound,
+                }}
+                testIdPrefix="composer-model-effort"
+              />
             </div>
-          )}
+          ) : null}
 
           {/* Mode toggles for selected providers (hidden in ROUTA mode) */}
           {agentRole !== "ROUTA" && selectedProvider === "claude" && (

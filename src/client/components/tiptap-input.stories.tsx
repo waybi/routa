@@ -207,15 +207,8 @@ const meta = {
       outputTokens: 1280,
       totalTokens: 1700,
     },
-    onFetchModels: async (provider: string) => {
-      if (provider === "opencode") {
-        return ["openai/gpt-5", "openai/gpt-5-mini", "anthropic/claude-sonnet-4-5"];
-      }
-      if (provider === "gemini") {
-        return ["google/gemini-2.5-pro", "google/gemini-2.5-flash"];
-      }
-      return [];
-    },
+    // The composer's model · effort capsule reads the shared catalog by itself;
+    // no per-story model source is needed.
     pendingSkill: null,
     onSkillInserted: () => {},
     prefillText: null,

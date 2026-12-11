@@ -641,7 +641,7 @@ describe("ChatPanel session model / reasoning effort", () => {
     expect(screen.queryByRole("combobox")).toBeNull();
     expect(screen.queryByTestId("session-config-bar")).toBeNull();
     expect(screen.queryByTestId("session-config-label")).toBeNull();
-    expect(mockTiptapProps.current?.hideLegacyModelPicker).toBe(true);
+    expect(mockTiptapProps.current?.hideModelPicker).toBe(true);
 
     openPicker();
     expect(screen.getByRole("group", { name: "DeepSeek" })).toBeTruthy();
@@ -656,7 +656,9 @@ describe("ChatPanel session model / reasoning effort", () => {
     renderSessionPanel();
 
     await waitFor(() => expect(mockDesktopAwareFetch).toHaveBeenCalled());
-    await waitFor(() => expect(mockTiptapProps.current?.hideLegacyModelPicker).toBe(false));
+    // A live session cannot switch model in place, so the composer's
+    // create-session capsule stays out of the way as well.
+    await waitFor(() => expect(mockTiptapProps.current?.hideModelPicker).toBe(true));
     expect(screen.queryByTestId("session-config-picker")).toBeNull();
     expect(mockTiptapProps.current?.beforeProviderSlot).toBeUndefined();
   });

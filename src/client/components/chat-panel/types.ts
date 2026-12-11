@@ -16,16 +16,14 @@ export interface SetupViewProps {
   // Input state
   setupInput: string;
   onSetupInputChange: (value: string) => void;
-  onStartSession: () => void;
+  /** Called with the model · effort chosen for the session about to be created. */
+  onStartSession: (value: { model: string; reasoningEffort: string }) => void;
   connected: boolean;
 
   // Provider selection
   providers: AcpProviderInfo[];
   selectedProvider: string;
   onProviderChange: (provider: string) => void;
-
-  // Model selection
-  onFetchModels: (provider: string) => Promise<string[]>;
 
   // Workspace & Repository
   workspaces: WorkspaceData[];

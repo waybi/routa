@@ -17,7 +17,6 @@ import { shortenRepoPath, type RepoSelection } from "./repo-picker";
 import {SessionConfigSelects, SetupView, hasSessionConfigPicker} from "./chat-panel/components";
 import {useChatMessages} from "./chat-panel/hooks";
 import {useSessionConfigOptions} from "./chat-panel/hooks/use-session-config-options";
-import {MODEL_CONFIG_ID, findOption} from "@/core/acp/config-options";
 import {type ParsedTask,} from "../utils/task-block-parser";
 import {type TaskInfo, TaskProgressBar, type FileChangesSummary} from "./task-progress-bar";
 import {
@@ -257,10 +256,23 @@ export function ChatPanel({
     // Re-read when a turn starts or ends, e.g. after a resume brought the process back.
     refreshKey: isSessionRunning,
   });
-  const sessionHasModelOption = Boolean(findOption(sessionConfig.configOptions ?? undefined, MODEL_CONFIG_ID));
   const storedSessionModel = activeSessionId
     ? sessions.find((session) => session.sessionId === activeSessionId)?.model
     : undefined;
+  // The toolbar capsule mirrors the live session and is read-only while the
+  // agent is gone. Whenever that slot exists it is the only model control; the
+  // composer's own capsule (model + effort for the next session) steps aside so
+  // the two never disagree.
+  // "new" / placeholder ids are route markers, not sessions: a composer on
+  // those must keep offering the create-session model · effort capsule.
+  const hasLiveSession = Boolean(
+    activeSessionId && activeSessionId !== "new" && activeSessionId !== "__placeholder__",
+  );
+  const sessionReservesModelSlot = hasSessionConfigPicker({
+    configOptions: sessionConfig.configOptions,
+    unavailable: sessionConfig.unavailable,
+    fallbackModel: storedSessionModel,
+  });
 
   // Extract task-type tool calls for TaskProgressBar (existing behavior)
   const delegatedTasks = useMemo<TaskInfo[]>(() => {
@@ -545,9 +557,12 @@ export function ChatPanel({
 
   const [setupInput, setSetupInput] = useState("");
 
-  const handleStartSession = useCallback(async () => {
+  const handleStartSession = useCallback(async (value: { model: string; reasoningEffort: string }) => {
     if (!setupInput.trim()) return;
-    await handleSend(setupInput, {});
+    await handleSend(setupInput, {
+      model: value.model || undefined,
+      reasoningEffort: value.reasoningEffort || undefined,
+    });
     setSetupInput("");
   }, [setupInput, handleSend]);
 
@@ -857,7 +872,6 @@ export function ChatPanel({
           providers={acp.providers}
           selectedProvider={acp.selectedProvider}
           onProviderChange={acp.setProvider}
-          onFetchModels={acp.listProviderModels}
           workspaces={workspaces}
           activeWorkspaceId={activeWorkspaceId ?? null}
           onWorkspaceChange={(id) => onWorkspaceChange?.(id)}
@@ -1020,13 +1034,8 @@ export function ChatPanel({
                   onRepoChange={handleRepoChange}
                   agentRole={agentRole}
                   usageInfo={usageInfo}
-                  onFetchModels={acp.listProviderModels}
-                  hideLegacyModelPicker={sessionHasModelOption}
-                  beforeProviderSlot={hasSessionConfigPicker({
-                    configOptions: sessionConfig.configOptions,
-                    unavailable: sessionConfig.unavailable,
-                    fallbackModel: storedSessionModel,
-                  }) ? (
+                  hideModelPicker={hasLiveSession}
+                  beforeProviderSlot={sessionReservesModelSlot ? (
                     <SessionConfigSelects
                       configOptions={sessionConfig.configOptions}
                       unavailable={sessionConfig.unavailable}

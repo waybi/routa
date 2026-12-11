@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { TiptapInput } from "../tiptap-input";
 
 vi.mock("@/i18n", () => ({
@@ -25,6 +25,23 @@ vi.mock("@/i18n", () => ({
       common: {
         send: "Send",
         stop: "Stop",
+      },
+      kanbanModelSelection: {
+        model: "Model",
+        reasoningEffort: "Reasoning effort",
+        defaultEffort: "Default",
+        followDefault: "Follow default",
+        noModels: "No models",
+        pickerAriaLabel: "Model / reasoning effort",
+      },
+      chat: {
+        sessionConfig: {
+          model: "Model",
+          reasoningEffort: "Reasoning effort",
+          defaultEffort: "Default",
+          unknownModel: "Not reported",
+          defaultModel: "Default model",
+        },
       },
       sessionDetailRedesign: {
         composer: { placeholder: "Dictionary placeholder" },
@@ -96,28 +113,39 @@ describe("TiptapInput paste handling", () => {
   });
 });
 
-describe("TiptapInput legacy model picker", () => {
-  function renderWith(hideLegacyModelPicker?: boolean) {
+describe("TiptapInput model · effort capsule", () => {
+  // The capsule pulls its choices from the shared catalog; answer it locally so
+  // the test never reaches the network.
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(
+      JSON.stringify({ entries: [{ value: "opencode-go/muse-ember-1.1-free", label: "Muse Ember 1.1 Free", group: "opencode-go" }], reasoningEfforts: [{ value: "high", label: "High" }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )));
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function renderWith(hideModelPicker?: boolean) {
     return render(
       <TiptapInput
         onSend={vi.fn()}
         selectedProvider="opencode"
         onRepoChange={vi.fn()}
         repoSelection={null}
-        onFetchModels={vi.fn(async () => ["anthropic/claude"])}
-        hideLegacyModelPicker={hideLegacyModelPicker}
+        hideModelPicker={hideModelPicker}
       />,
     );
   }
 
-  it("keeps the opencode model picker by default", () => {
+  it("shows the shared capsule by default (models and effort in one control)", () => {
     renderWith();
-    expect(screen.getByTitle("Select model")).toBeTruthy();
+    expect(screen.getByTestId("composer-model-effort")).toBeTruthy();
   });
 
-  it("hides the opencode model picker when the session has its own model option", () => {
+  it("steps aside when the live session already owns the model config", () => {
     renderWith(true);
-    expect(screen.queryByTitle("Select model")).toBeNull();
+    expect(screen.queryByTestId("composer-model-effort")).toBeNull();
   });
 });
 

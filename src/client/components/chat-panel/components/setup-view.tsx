@@ -2,12 +2,13 @@
 
 import { useCallback, useState } from "react";
 import { ProviderDropdown } from "./provider-dropdown";
-import { ModelDropdown } from "./model-dropdown";
 import { RepoPicker } from "../../repo-picker";
 import type { SetupViewProps } from "../types";
 import { Sparkles, ArrowRight } from "lucide-react";
 import { WorkspaceSwitcher } from "../../workspace-switcher";
 import { useTranslation } from "@/i18n";
+import { ModelEffortPicker, type ModelEffortValue } from "../../model-effort-picker";
+import { useModelEffortChoices } from "@/client/model-effort/use-model-effort-choices";
 
 
 export function SetupView({
@@ -18,7 +19,6 @@ export function SetupView({
   providers,
   selectedProvider,
   onProviderChange,
-  onFetchModels,
   workspaces,
   activeWorkspaceId,
   onWorkspaceChange,
@@ -29,25 +29,24 @@ export function SetupView({
   onAgentRoleChange,
 }: SetupViewProps) {
   const { t } = useTranslation();
-  const [selectedModel, setSelectedModel] = useState("");
+  // Model · effort for the session this view is about to create. Choices come
+  // from the shared catalog so the empty state offers the same tiers as the
+  // composer it replaces.
+  const [modelEffort, setModelEffort] = useState<ModelEffortValue>({ model: "", reasoningEffort: "" });
+  const choicesByProvider = useModelEffortChoices(selectedProvider ? [selectedProvider] : []);
+  const choices = selectedProvider ? choicesByProvider[selectedProvider] : undefined;
 
   const handleProviderChange = useCallback((providerId: string) => {
-    setSelectedModel("");
+    setModelEffort({ model: "", reasoningEffort: "" });
     onProviderChange(providerId);
   }, [onProviderChange]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      onStartSession();
+      onStartSession(modelEffort);
     }
-  }, [onStartSession]);
-
-  const handleFetchModels = useCallback(() => {
-    return onFetchModels(selectedProvider);
-  }, [onFetchModels, selectedProvider]);
-
-  const supportsModelSelection = selectedProvider === "opencode" || selectedProvider === "gemini";
+  }, [onStartSession, modelEffort]);
 
   return (
     <div className="flex-1 overflow-y-auto">
@@ -78,15 +77,20 @@ export function SetupView({
                 />
               )}
             </div>
-            {supportsModelSelection && (
-              <ModelDropdown
-                selectedModel={selectedModel}
-                onModelChange={setSelectedModel}
-                onFetchModels={handleFetchModels}
-              />
-            )}
+            <ModelEffortPicker
+              choices={choices}
+              model={modelEffort.model}
+              reasoningEffort={modelEffort.reasoningEffort}
+              onChange={setModelEffort}
+              disabled={!connected}
+              emptyLabel={t.chat.sessionConfig.defaultModel}
+              effortEmptyLabel={t.chat.sessionConfig.defaultEffort}
+              ariaLabel={`${t.chat.sessionConfig.model} / ${t.chat.sessionConfig.reasoningEffort}`}
+              searchable={{ placeholder: t.chatPanel.filterModels, noMatch: t.chatPanel.noModelsFound }}
+              testIdPrefix="setup-model-effort"
+            />
             <button
-              onClick={onStartSession}
+              onClick={() => onStartSession(modelEffort)}
               disabled={!setupInput.trim() || !connected}
               className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium text-on-accent bg-accent hover:opacity-90 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
             >

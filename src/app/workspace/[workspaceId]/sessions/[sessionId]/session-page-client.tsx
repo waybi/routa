@@ -245,6 +245,10 @@ export function SessionPageClient() {
   const [canvasPromptPrefill, setCanvasPromptPrefill] = useState<string | null>(null);
   const navigationTargetRef = useRef<string | null>(null);
   const displaySessionId = focusedSessionId ?? sessionId;
+  // "new" / "__placeholder__" are create-a-session markers, not sessions: the
+  // composer must treat them as "no session yet" so its model · effort picker
+  // and onEnsureSession creation path stay live.
+  const isCreateSessionRoute = sessionId === "new" || sessionId === "__placeholder__";
 
   const {
     specialists,
@@ -725,8 +729,8 @@ export function SessionPageClient() {
 
   const ensureSessionForChat = useCallback(async (cwd?: string, provider?: string, modeId?: string, model?: string, reasoningEffort?: string): Promise<string | null> => {
     await ensureConnected();
-    // Always use the current session from URL
-    if (sessionId) return sessionId;
+    // Always use the current session from URL (route markers create a session)
+    if (sessionId && !isCreateSessionRoute) return sessionId;
 
     // Fallback: create a new session
     const selectedSpec = selectedSpecialistId
@@ -747,7 +751,7 @@ export function SessionPageClient() {
       return result.sessionId;
     }
     return null;
-  }, [acp, sessionId, ensureConnected, selectedAgent, selectedSpecialistId, workspaceId, router, resolveAgentConfig, repoSelection?.branch, specialists]);
+  }, [acp, sessionId, isCreateSessionRoute, ensureConnected, selectedAgent, selectedSpecialistId, workspaceId, router, resolveAgentConfig, repoSelection?.branch, specialists]);
 
   const handleAgentChange = useCallback((value: string) => {
     // Check if selecting a custom specialist (prefixed with "specialist:")
@@ -970,7 +974,7 @@ export function SessionPageClient() {
   const chatPanel = (
     <ChatPanel
       acp={acp}
-      activeSessionId={displaySessionId}
+      activeSessionId={isCreateSessionRoute ? null : displaySessionId}
       traceSessionId={displaySessionId}
       onEnsureSession={ensureSessionForChat}
       onSelectSession={handleSelectSession}

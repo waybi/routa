@@ -11,7 +11,7 @@ import { I18nProvider } from "@/i18n";
 import { LOCALE_STORAGE_KEY } from "@/i18n/types";
 
 import { SettingsPanel } from "../settings-panel";
-import { ModelDropdown } from "../chat-panel/components/model-dropdown";
+import { ModelEffortPicker } from "../model-effort-picker";
 import { LeftSidebar } from "@/app/workspace/[workspaceId]/sessions/[sessionId]/left-sidebar";
 import { KanbanCardActivityBar } from "@/app/workspace/[workspaceId]/kanban/kanban-card-activity";
 import { createDetailTask } from "@/app/workspace/[workspaceId]/kanban/__tests__/kanban-detail-fixtures";
@@ -123,10 +123,18 @@ describe.each(["zh", "en"] as const)("residual English cleared (%s)", (locale) =
     expect(screen.getByRole("button", { name: expected.openTasks })).toBeTruthy();
   });
 
-  it("model dropdown default label and filter", async () => {
-    withLocale(locale, <ModelDropdown selectedModel="" onModelChange={vi.fn()} onFetchModels={async () => []} />);
-    const trigger = screen.getByText(expected.defaultModel);
-    fireEvent.click(trigger);
+  it("model · effort picker default label and filter", async () => {
+    withLocale(locale, (
+      <ModelEffortPicker
+        choices={{ models: [{ value: "opencode-go/muse-ember-1.1-free", label: "Muse Ember 1.1 Free" }], reasoningEfforts: [{ value: "high", label: "High" }] }}
+        model=""
+        reasoningEffort=""
+        onChange={vi.fn()}
+        emptyLabel={expected.defaultModel}
+        searchable={{ placeholder: expected.filter, noMatch: locale === "zh" ? "未找到模型" : "No models" }}
+      />
+    ));
+    fireEvent.click(screen.getByTestId("model-effort-picker"));
     expect(await screen.findByPlaceholderText(expected.filter)).toBeTruthy();
   });
 

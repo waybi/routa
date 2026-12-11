@@ -473,7 +473,7 @@ export function HomeInput({
           undefined,
           undefined,
           undefined,
-          pickedEffort || undefined,
+          (context.reasoningEffort ?? pickedEffort) || undefined,
         );
 
         if (result?.sessionId) {
@@ -592,7 +592,7 @@ export function HomeInput({
             }))}
             repoPathDisplay="hidden"
             agentRole={selectedRole}
-            onFetchModels={acp.listProviderModels}
+            hideModelPicker={showModelEffortPicker || alwaysShowModelEffortPicker}
             pendingSkill={pendingSkill}
             onSkillInserted={() => setPendingSkill(null)}
             insertTextRequest={insertTextRequest}
