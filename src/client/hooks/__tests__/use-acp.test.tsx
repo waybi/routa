@@ -77,12 +77,17 @@ describe("useAcp selected provider persistence", () => {
   });
 
   it("round-trips the selected provider through localStorage", () => {
-    expect(loadSelectedAcpProvider()).toBe("claude");
+    expect(loadSelectedAcpProvider()).toBe("opencode");
 
     saveSelectedAcpProvider("codex");
 
     expect(loadSelectedAcpProvider()).toBe("codex");
     expect(window.localStorage.getItem("routa.acp.selectedProvider")).toBe("codex");
+  });
+
+  it("defaults to opencode when no provider was stored", () => {
+    const { result } = renderHook(() => useAcp());
+    expect(result.current.selectedProvider).toBe("opencode");
   });
 
   it("hydrates selectedProvider from storage on mount", () => {

@@ -129,15 +129,18 @@ function getInitialProviderFallbacks(): AcpProviderInfo[] {
   );
 }
 
+/** Default executor when the user has never picked one in a composer. */
+export const DEFAULT_ACP_PROVIDER_ID = "opencode";
+
 export function loadSelectedAcpProvider(): string {
   if (typeof window === "undefined" || !window.localStorage) {
-    return "claude";
+    return DEFAULT_ACP_PROVIDER_ID;
   }
   try {
     const stored = window.localStorage.getItem(ACP_SELECTED_PROVIDER_STORAGE_KEY)?.trim();
-    return stored || "claude";
+    return stored || DEFAULT_ACP_PROVIDER_ID;
   } catch {
-    return "claude";
+    return DEFAULT_ACP_PROVIDER_ID;
   }
 }
 
@@ -275,7 +278,7 @@ export function useAcp(baseUrl: string = ""): UseAcpState & UseAcpActions {
     updates: [],
     providers: getInitialProviderFallbacks(),
     // Always use SSR-safe default; useEffect below hydrates from localStorage
-    selectedProvider: "claude",
+    selectedProvider: DEFAULT_ACP_PROVIDER_ID,
     loading: false,
     error: null,
     authError: null,
@@ -285,7 +288,7 @@ export function useAcp(baseUrl: string = ""): UseAcpState & UseAcpActions {
   // Hydrate selectedProvider from localStorage after mount to avoid SSR mismatch
   useEffect(() => {
     const persisted = loadSelectedAcpProvider();
-    if (persisted !== "claude") {
+    if (persisted !== DEFAULT_ACP_PROVIDER_ID) {
       setState((s) => ({ ...s, selectedProvider: persisted }));
     }
   }, []);
