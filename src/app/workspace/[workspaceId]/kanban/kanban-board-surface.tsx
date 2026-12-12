@@ -300,6 +300,10 @@ export function KanbanBoardSurface({
               />
             </div>
           )}
+          {/* No cards: the lanes are all empty rails, so skip the board columns
+              entirely and leave the page to the empty state. The file-changes
+              drawer and the agent panel stay available. */}
+          {boardTasks.length > 0 && (
           <div className="flex-1 min-h-0 overflow-auto pb-2" data-testid="kanban-board-content">
             <DndContext
               sensors={sensors}
@@ -477,6 +481,7 @@ export function KanbanBoardSurface({
               )}
             </DndContext>
           </div>
+          )}
         </div>
 
         {agentPanelOpen && agentSessionId && acp && (

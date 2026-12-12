@@ -258,6 +258,8 @@ describe("AC10 skeleton, error and empty states", () => {
     renderTab([]);
     const empty = screen.getByTestId("ui-empty-state");
     expect(empty.textContent).toContain("This board has no cards yet");
+    // No cards: the lanes are not rendered at all, only the empty state.
+    expect(screen.queryAllByTestId("kanban-column")).toHaveLength(0);
     fireEvent.click(within(empty).getByTestId("kanban-empty-new-card"));
     expect(screen.getByTestId("kanban-create-submit")).toBeTruthy();
   });
