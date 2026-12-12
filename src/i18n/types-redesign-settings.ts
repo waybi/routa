@@ -122,6 +122,10 @@ export interface RedesignSettingsTranslationDictionarySections {
   kanbanModelTiers: {
     title: string;
     description: string;
+    /** Board chip; {board} = current board name. */
+    boardLabel: string;
+    /** Shown while the current board executor is being resolved. */
+    loadingProvider: string;
     order: string;
     /** Small heading above the resolution order steps. */
     orderTitle: string;
@@ -136,6 +140,7 @@ export interface RedesignSettingsTranslationDictionarySections {
     /** Hover text on the dot shown when a tier has an override. */
     overriddenHint: string;
     /** First dropdown option; {model} = code tier default. */
+    followAgentDefault: string;
     followCodeDefault: string;
     effective: string;
     sourceGlobal: string;

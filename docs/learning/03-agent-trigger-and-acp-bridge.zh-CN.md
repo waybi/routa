@@ -425,14 +425,15 @@ Specialist 可以指定 `modelTier`，系统根据 tier + provider 自动选模�
 卡片 assignedModel
   > 看板列步骤 model（看板设置里选「跟随默认」= 留空）
   > 岗位自己的 model（specialist.model）
-  > 看板施工者默认模型（设置 › 岗位页顶部；只对 dsh 生效）
+  > 看板施工者默认模型（设置 › 岗位页顶部；跟随当前看板执行器）
   > PROVIDER_MODEL_TIERS[provider][岗位档位]（代码默认）
   > acp profile 兜底模型（不传 DSH_ACP_MODEL）
 ~~~
 
-「看板施工者默认模型」按快速 / 平衡 / 智能三档各存一个模型 id；下拉开放 Local 7357 和 opencode-go 分组，存在服务端文件
+「看板施工者默认模型」按快速 / 平衡 / 智能三档各存一个模型 id；下拉开放当前执行器广告的全部分组，存在服务端文件
 `~/.routa/kanban-model-tiers.json`（环境变量 `ROUTA_KANBAN_MODEL_TIERS_FILE` 可改路径），
-接口 `GET/PUT /api/kanban/model-tiers`（PUT 传 `null` 或空串 = 跟随代码默认）。
+接口 `GET/PUT /api/kanban/model-tiers?provider=<id>`。`provider` 必填，由设置页从当前看板的执行器传入；
+切换看板或执行器后卡片读写同一张表，各执行器的配置分表保存（PUT 传 `null` 或空串 = 跟随代码默认）。
 每次起施工者都重新读这个文件，所以改完不用重启；正在跑的施工者不受影响。
 DSH 新建会话只查已有 configOptions 缓存，不额外启动探针。已知非 local-7357 模型传
 `DSH_ACP_PROVIDER=<组>` 和 `DSH_ACP_MODEL=<裸模型名>`；local-7357 或解析不到时仍只传原模型值。

@@ -66,6 +66,17 @@ describe("parseCatalogChoices", () => {
     expect(choices.reasoningEfforts).toEqual([{ value: "high", label: "High" }]);
   });
 
+  it("derives a group from the provider prefix when the catalog has none", () => {
+    const choices = parseCatalogChoices({
+      entries: [
+        { value: "opencode-go/muse-ember-1.1-free", label: "OpenCode Go / Muse Ember 1.1 Free", source: "provider" },
+      ],
+    });
+    expect(choices.models).toEqual([
+      { value: "opencode-go/muse-ember-1.1-free", label: "OpenCode Go / Muse Ember 1.1 Free", source: "provider", group: "OpenCode Go" },
+    ]);
+  });
+
   it("survives a malformed payload", () => {
     expect(parseCatalogChoices(null).models).toEqual([]);
     expect(parseCatalogChoices({ entries: "nope" }).models).toEqual([]);

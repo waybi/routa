@@ -2,7 +2,10 @@
 
 /**
  * Settings card: global per-tier default models and reasoning efforts for
- * DSH lane agents.
+ * lane agents. The provider is not fixed here: it follows the board currently
+ * open in the Kanban tab, so switching the board executor switches both the
+ * values shown and the table saved. ACP selection is the fallback when no
+ * board has been opened yet.
  * Sits on top of Settings › Specialists; values are stored server side
  * (GET/PUT /api/kanban/model-tiers) and read when each lane agent starts.
  */
@@ -22,6 +25,7 @@ import {
   type KanbanModelTierKey,
   type KanbanModelTiersData,
 } from "@/client/kanban-model-tiers/use-kanban-model-tiers";
+import { useKanbanBoardProvider } from "@/client/kanban-model-tiers/kanban-board-provider";
 import { Select } from "./select";
 
 const TIER_CHIP: Record<KanbanModelTierKey, string> = {
@@ -38,16 +42,31 @@ const BADGE_BASE = "inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5
 const BADGE_GLOBAL = `${BADGE_BASE} bg-desktop-accent/10 text-desktop-accent`;
 const BADGE_DEFAULT = `${BADGE_BASE} bg-desktop-bg-secondary text-desktop-text-muted`;
 
+const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
+  opencode: "OpenCode",
+  dsh: "DSH",
+  claude: "Claude Code",
+  codex: "Codex",
+  pi: "PI",
+};
+
+function providerDisplayName(providerId: string | undefined): string {
+  if (!providerId) return "…";
+  return PROVIDER_DISPLAY_NAMES[providerId] ?? providerId;
+}
+
 type SaveState = { tier: KanbanModelTierKey; status: "saving" | "saved" | "error"; error?: string } | null;
 
 export function KanbanModelTiersCard() {
   const { t, locale } = useTranslation();
   const copy = t.kanbanModelTiers;
   const specialistLocale = toSpecialistLocale(locale);
-  const { data, error, setData } = useKanbanModelTiers(specialistLocale);
-  const choicesProviderId = data?.providerId ?? "dsh";
-  const choices = useModelEffortChoices([choicesProviderId]);
-  const choicesForProvider = choices[choicesProviderId];
+  const { providerId: boardProviderId, boardName, fromBoard } = useKanbanBoardProvider();
+  const { data, error, setData } = useKanbanModelTiers(specialistLocale, boardProviderId);
+  const choicesProviderId = data?.providerId ?? boardProviderId;
+  const providerLabel = providerDisplayName(choicesProviderId);
+  const choices = useModelEffortChoices(choicesProviderId ? [choicesProviderId] : []);
+  const choicesForProvider = choicesProviderId ? choices[choicesProviderId] : undefined;
   const laneModels = useMemo(
     () => filterLaneModelChoices(choicesForProvider?.models),
     [choicesForProvider],
@@ -61,6 +80,7 @@ export function KanbanModelTiersCard() {
   // Explicit only: a catalog refresh re-probes the agent on the server, which
   // starts one agent process. Never wire this to an effect or a poll.
   const handleRefreshChoices = async () => {
+    if (!choicesProviderId) return;
     setRefreshing(true);
     setRefreshError(null);
     try {
@@ -81,11 +101,12 @@ export function KanbanModelTiersCard() {
   };
 
   const handleChange = async (tier: KanbanModelTierKey, value: string, field: "model" | "effort") => {
+    if (!choicesProviderId) return;
     setSaveState({ tier, status: "saving" });
     try {
       setData(field === "model"
-        ? await saveKanbanModelTier(tier, value || null, specialistLocale)
-        : await saveKanbanModelTierEffort(tier, value || null, specialistLocale));
+        ? await saveKanbanModelTier(tier, value || null, specialistLocale, choicesProviderId)
+        : await saveKanbanModelTierEffort(tier, value || null, specialistLocale, choicesProviderId));
       setSaveState({ tier, status: "saved" });
     } catch (reason) {
       setSaveState({ tier, status: "error", error: reason instanceof Error ? reason.message : String(reason) });
@@ -96,13 +117,25 @@ export function KanbanModelTiersCard() {
     <section
       className="mx-4 mt-4 shrink-0 overflow-hidden rounded-md border border-desktop-border bg-desktop-bg-primary"
       data-testid="kanban-model-tiers-card"
+      data-provider={choicesProviderId ?? ""}
+      data-provider-source={fromBoard ? "board" : "acp"}
     >
       <header className="border-b border-desktop-border bg-desktop-bg-secondary/80 px-4 py-3">
         <div className="flex items-center gap-2">
           <Cpu className="h-4 w-4 shrink-0 text-desktop-accent" aria-hidden />
           <h2 className="text-[13px] font-semibold text-desktop-text-primary">{copy.title}</h2>
+          {fromBoard && boardName ? (
+            <span
+              className="truncate rounded border border-desktop-border bg-desktop-bg-primary px-1.5 py-0.5 text-[10px] text-desktop-text-muted"
+              data-testid="kanban-model-tiers-board"
+            >
+              {copy.boardLabel.replace("{board}", boardName)}
+            </span>
+          ) : null}
         </div>
-        <p className="mt-1 text-[11px] leading-5 text-desktop-text-secondary">{copy.description}</p>
+        <p className="mt-1 text-[11px] leading-5 text-desktop-text-secondary">
+          {copy.description.replace("{provider}", providerLabel)}
+        </p>
         <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
           <span className="text-[11px] font-medium text-desktop-text-muted">{copy.orderTitle}</span>
           <ol className="flex flex-wrap items-center gap-1" data-testid="kanban-model-tiers-order">
@@ -125,6 +158,12 @@ export function KanbanModelTiersCard() {
       </header>
 
       <div className="px-4 py-3">
+        {!choicesProviderId ? (
+          <div className="mb-3 rounded-sm border border-desktop-border bg-desktop-bg-secondary px-3 py-2 text-[11px] text-desktop-text-muted">
+            {copy.loadingProvider}
+          </div>
+        ) : null}
+
         {error && !data ? (
           <div className="mb-3 rounded-sm border border-danger bg-danger-subtle px-3 py-2 text-[11px] text-danger">
             {copy.loadFailed.replace("{error}", error)}
@@ -161,7 +200,7 @@ export function KanbanModelTiersCard() {
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-desktop-border bg-desktop-bg-secondary/40 px-4 py-2">
         <span className="text-[11px] text-desktop-text-muted">
-          {copy.choicesSource}
+          {copy.choicesSource.replace("{provider}", providerLabel)}
           {refreshedAt ? ` · ${copy.refreshedAt.replace("{time}", refreshedAt)}` : null}
         </span>
         <button
@@ -312,7 +351,11 @@ function TierRow({
               className="w-full min-w-0 px-2 py-1 text-[12px]"
               data-testid={`kanban-model-tier-${tier}-select`}
             >
-              <option value="">{copy.followCodeDefault.replace("{model}", state?.codeDefault ?? "…")}</option>
+              <option value="">
+                {state?.codeDefault
+                  ? copy.followCodeDefault.replace("{model}", state.codeDefault)
+                  : copy.followAgentDefault}
+              </option>
               {legacyOption ? (
                 <optgroup label={copy.groupCurrent}>
                   <option value={legacyOption.value}>{legacyOption.label}</option>

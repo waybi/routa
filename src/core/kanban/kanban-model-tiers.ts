@@ -163,30 +163,76 @@ function sanitizeSettings(raw: unknown): KanbanModelTierSettings {
   return result;
 }
 
-/** Current settings; a missing or unreadable file means "no settings". */
-export function readKanbanModelTierSettings(): KanbanModelTierSettings {
+function readStoredFile(): Record<string, unknown> | undefined {
   const filePath = getKanbanModelTiersFilePath();
   let text: string;
   try {
     text = fs.readFileSync(filePath, "utf8");
   } catch {
-    return {};
+    return undefined;
   }
   try {
-    return sanitizeSettings(JSON.parse(text));
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : undefined;
   } catch (error) {
     console.warn(`[kanban-model-tiers] Ignoring unreadable ${filePath}:`, error);
-    return {};
+    return undefined;
   }
 }
 
+function readProviderBuckets(raw: Record<string, unknown>): Record<string, unknown> {
+  return raw.providers && typeof raw.providers === "object" && !Array.isArray(raw.providers)
+    ? raw.providers as Record<string, unknown>
+    : {};
+}
+
+/**
+ * Settings for one lane provider. Entries under `providers[providerId]` win
+ * over legacy `tiers` entries that target the same provider; legacy entries
+ * without a provider stay dsh-only.
+ */
+export function readKanbanModelTierSettings(
+  providerId: string = KANBAN_MODEL_TIER_PROVIDER_ID,
+): KanbanModelTierSettings {
+  const raw = readStoredFile();
+  if (!raw) return {};
+  const legacy = sanitizeSettings({ tiers: raw.tiers });
+  const bucketRaw = readProviderBuckets(raw)[providerId];
+  const bucket = bucketRaw ? sanitizeSettings(bucketRaw) : {};
+  const merged: KanbanModelTierSettings = {};
+  for (const key of KANBAN_MODEL_TIER_KEYS) {
+    const legacyEntry = legacy[key];
+    const legacyProvider = legacyEntry
+      ? legacyEntry.provider ?? KANBAN_MODEL_TIER_PROVIDER_ID
+      : undefined;
+    const fromLegacy = legacyEntry && legacyProvider === providerId ? legacyEntry : undefined;
+    const fromBucket = bucket[key] ? { ...bucket[key], provider: providerId } : undefined;
+    const entry = { ...fromLegacy, ...fromBucket };
+    if (entry.model || entry.reasoningEffort) merged[key] = entry;
+  }
+  return merged;
+}
+
 /** Replace the stored settings (atomic write, new format). Blank fields and tiers are dropped. */
-export function writeKanbanModelTierSettings(settings: KanbanModelTierSettings): KanbanModelTierSettings {
+export function writeKanbanModelTierSettings(
+  settings: KanbanModelTierSettings,
+  providerId: string = KANBAN_MODEL_TIER_PROVIDER_ID,
+): KanbanModelTierSettings {
   const clean = sanitizeSettings({ tiers: settings });
   const filePath = getKanbanModelTiersFilePath();
+  const raw = readStoredFile() ?? {};
+  const providers = { ...readProviderBuckets(raw) };
+  if (providerId === KANBAN_MODEL_TIER_PROVIDER_ID) {
+    // Legacy block is the canonical dsh table; old readers keep working.
+    raw.tiers = clean;
+  } else {
+    providers[providerId] = clean;
+  }
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify({ tiers: clean, updatedAt: new Date().toISOString() }, null, 2)}\n`);
+  fs.writeFileSync(tmpPath, `${JSON.stringify({ ...raw, tiers: raw.tiers ?? {}, providers, updatedAt: new Date().toISOString() }, null, 2)}\n`);
   fs.renameSync(tmpPath, filePath);
   return clean;
 }
@@ -201,16 +247,21 @@ function toOverrides(settings: KanbanModelTierSettings): KanbanModelTierOverride
 }
 
 /** Current per-tier models (the model half of the settings). */
-export function readKanbanModelTierOverrides(): KanbanModelTierOverrides {
-  return toOverrides(readKanbanModelTierSettings());
+export function readKanbanModelTierOverrides(
+  providerId: string = KANBAN_MODEL_TIER_PROVIDER_ID,
+): KanbanModelTierOverrides {
+  return toOverrides(readKanbanModelTierSettings(providerId));
 }
 
 /**
  * Replace the stored per-tier models. Only the model half changes: each
  * tier's stored reasoning effort is kept. Blank or invalid models are dropped.
  */
-export function writeKanbanModelTierOverrides(overrides: KanbanModelTierOverrides): KanbanModelTierOverrides {
-  const current = readKanbanModelTierSettings();
+export function writeKanbanModelTierOverrides(
+  overrides: KanbanModelTierOverrides,
+  providerId: string = KANBAN_MODEL_TIER_PROVIDER_ID,
+): KanbanModelTierOverrides {
+  const current = readKanbanModelTierSettings(providerId);
   const next: KanbanModelTierSettings = {};
   for (const key of KANBAN_MODEL_TIER_KEYS) {
     next[key] = {
@@ -219,13 +270,16 @@ export function writeKanbanModelTierOverrides(overrides: KanbanModelTierOverride
       reasoningEffort: current[key]?.reasoningEffort,
     };
   }
-  return toOverrides(writeKanbanModelTierSettings(next));
+  return toOverrides(writeKanbanModelTierSettings(next, providerId));
 }
 
-/** Code default (PROVIDER_MODEL_TIERS) for a provider tier, if the provider has a tier table. */
+/** Code default (PROVIDER_MODEL_TIERS) for a provider tier, if the provider has a real table. */
 export function getCodeDefaultTierModel(providerId: string, tier: KanbanModelTierKey): string | undefined {
   if (!PROVIDER_MODEL_TIERS[providerId]) return undefined;
-  return getModelForProvider(providerId, tier);
+  const model = getModelForProvider(providerId, tier);
+  // Dynamic providers (opencode) register the tier name as a placeholder;
+  // handing "fast"/"smart" to the agent would be an invalid model id.
+  return model === tier ? undefined : model;
 }
 
 /**
@@ -241,7 +295,7 @@ export function getCodeDefaultTierModel(providerId: string, tier: KanbanModelTie
 export function resolveTierModelForProvider(
   providerId: string,
   tier: ModelTier | string | undefined,
-  settings: KanbanModelTierSettings = readKanbanModelTierSettings(),
+  settings: KanbanModelTierSettings = readKanbanModelTierSettings(providerId),
 ): string | undefined {
   const tierKey = modelTierToKey(tier);
   if (!tierKey) return undefined;
@@ -270,7 +324,7 @@ export function resolveTierReasoningEffortForProvider(
 ): string | undefined {
   const tierKey = modelTierToKey(tier);
   if (!tierKey) return undefined;
-  const entry = (settings ?? readKanbanModelTierSettings())[tierKey];
+  const entry = (settings ?? readKanbanModelTierSettings(providerId))[tierKey];
   if (!entry || (entry.provider ?? KANBAN_MODEL_TIER_PROVIDER_ID) !== providerId) return undefined;
   return entry.reasoningEffort;
 }
@@ -284,12 +338,14 @@ export interface KanbanModelTierState {
 }
 
 export function describeKanbanModelTiers(
-  settings: KanbanModelTierSettings = readKanbanModelTierSettings(),
+  settings?: KanbanModelTierSettings,
+  providerId: string = KANBAN_MODEL_TIER_PROVIDER_ID,
 ): Record<KanbanModelTierKey, KanbanModelTierState> {
+  const scoped = settings ?? readKanbanModelTierSettings(providerId);
   const entries = KANBAN_MODEL_TIER_KEYS.map((key) => {
-    const codeDefault = getCodeDefaultTierModel(KANBAN_MODEL_TIER_PROVIDER_ID, key) ?? "";
-    const override = settings[key]?.model ?? null;
-    const effort = settings[key]?.reasoningEffort ?? null;
+    const codeDefault = getCodeDefaultTierModel(providerId, key) ?? "";
+    const override = scoped[key]?.model ?? null;
+    const effort = scoped[key]?.reasoningEffort ?? null;
     return [key, {
       override,
       codeDefault,

@@ -815,15 +815,10 @@ export async function handleSessionNew({
       // configOptions: apply model first, then reasoning effort.
       if (manager.getProcess(sessionId)) {
         // Reasoning effort: request (card > column step, decided upstream)
-        // > the specialist tier's global effort (dsh only) > acp default.
-        // Independent of which layer chose the model.
-        // A blank request value keeps its old meaning when no tier effort is set.
-        // dsh only on purpose: ~/.routa/kanban-model-tiers.json is the dsh
-        // lane tier table (KANBAN_MODEL_TIER_PROVIDER_ID), its efforts are
-        // picked from dsh's config-options, and the resolver returns
-        // undefined for any other provider. Other providers keep the request
-        // effort or their own default.
-        const tierEffort = !reasoningEffort && provider === "dsh" && specialist?.defaultModelTier
+        // > the specialist tier's global effort for this provider > acp
+        // default. The tier file keeps one table per provider (dsh lives in
+        // the legacy block), so opencode lanes read their own efforts.
+        const tierEffort = !reasoningEffort && specialist?.defaultModelTier
           ? resolveTierReasoningEffortForProvider(provider, specialist.defaultModelTier)
           : undefined;
         const effortToApply = tierEffort ?? reasoningEffort;

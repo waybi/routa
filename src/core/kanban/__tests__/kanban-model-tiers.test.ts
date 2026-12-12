@@ -143,6 +143,26 @@ describe("kanban global model tiers", () => {
     });
   });
 
+  it("keeps a separate opencode table next to the legacy dsh one", () => {
+    writeKanbanModelTierSettings({ fast: { model: "claude-haiku-5-5" } });
+    writeKanbanModelTierSettings({
+      fast: { model: "opencode-go/muse-ember-1.1-free" },
+      smart: { model: "opencode-go/deepseek-v4.1-flash", reasoningEffort: "max" },
+    }, "opencode");
+
+    expect(resolveTierModelForProvider("opencode", ModelTier.FAST)).toBe("opencode-go/muse-ember-1.1-free");
+    expect(resolveTierReasoningEffortForProvider("opencode", ModelTier.SMART)).toBe("max");
+    // The dsh legacy table is untouched and still resolves.
+    expect(resolveTierModelForProvider("dsh", ModelTier.FAST)).toBe("claude-haiku-5-5");
+    expect(resolveTierModelForProvider("dsh", ModelTier.SMART)).toBe(PROVIDER_MODEL_TIERS.dsh.smart);
+    // opencode has no real code tier table: blank means "agent default".
+    expect(describeKanbanModelTiers(undefined, "opencode").balanced.codeDefault).toBe("");
+  });
+
+  it("ignores dynamic providers' placeholder code tiers", () => {
+    expect(resolveTierModelForProvider("opencode", ModelTier.SMART)).toBeUndefined();
+  });
+
   describe("per-tier reasoning effort", () => {
     it("round-trips the new format and writes only non-blank fields", () => {
       const saved = writeKanbanModelTierSettings({

@@ -81,11 +81,16 @@ export function parseCatalogChoices(
     const value = custom || keepRawModelValues ? (rawValue || entry.value) : entry.value;
     if (!value || seenModels.has(value)) continue;
     seenModels.add(value);
+    const label = entry.label?.trim() || value;
+    // Providers without config-option groups (opencode) still label rows as
+    // "OpenCode Go / Muse Ember"; use that prefix so the lane picker can group.
+    const group = entry.group
+      ?? (label.includes(" / ") ? label.slice(0, label.indexOf(" / ")).trim() : undefined);
     models.push({
       value,
-      label: entry.label?.trim() || value,
+      label,
       source: custom ? "custom" : "provider",
-      ...(entry.group ? { group: entry.group } : {}),
+      ...(group ? { group } : {}),
     });
   }
 

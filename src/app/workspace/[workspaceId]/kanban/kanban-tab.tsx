@@ -48,6 +48,7 @@ import { useKanbanAgentInput } from "./use-kanban-agent-input";
 import { useEnsureKanbanAgentSession } from "./use-ensure-kanban-agent-session";
 import { useKanbanDetailSplit } from "./use-kanban-detail-split";
 import { useKanbanTaskDetailHydration } from "./use-kanban-task-detail-hydration";
+import { publishKanbanBoardContext } from "@/client/kanban-model-tiers/kanban-board-provider";
 
 interface SpecialistOption {
   id: string;
@@ -310,6 +311,18 @@ export function KanbanTab({
     () => resolveKanbanBoardAutoProviderId(board, acp?.selectedProvider),
     [acp?.selectedProvider, board],
   );
+  // Settings › Specialists edits the tier table for the board currently shown
+  // here. Publish the effective executor so the card follows board switching
+  // instead of hardcoding a provider of its own.
+  useEffect(() => {
+    if (!board?.id || !boardAutoProviderId) return;
+    publishKanbanBoardContext({
+      workspaceId,
+      boardId: board.id,
+      boardName: board.name,
+      providerId: boardAutoProviderId,
+    });
+  }, [board?.id, board?.name, boardAutoProviderId, workspaceId]);
   const activeTaskEffectiveAutomation = useMemo(
     () => activeTask
       ? resolveEffectiveTaskAutomation(activeTask, board?.columns ?? [], resolveSpecialist, {

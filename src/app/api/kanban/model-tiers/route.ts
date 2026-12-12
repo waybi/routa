@@ -4,8 +4,8 @@ import {
   describeKanbanModelTiers,
   isValidKanbanTierModelId,
   isValidKanbanTierReasoningEffort,
+  isValidKanbanTierProviderId,
   KANBAN_MODEL_TIER_KEYS,
-  KANBAN_MODEL_TIER_PROVIDER_ID,
   modelTierToKey,
   readKanbanModelTierSettings,
   writeKanbanModelTierSettings,
@@ -17,7 +17,12 @@ import { loadSpecialistsSync } from "@/core/orchestration/specialist-prompts";
 export const dynamic = "force-dynamic";
 
 /**
- * Global per-tier default models and reasoning efforts for DSH lane agents.
+ * Global per-tier default models and reasoning efforts for lane agents.
+ *
+ * `?provider=` selects the lane provider whose tiers are read/written. It is
+ * required: the settings card passes the board currently open in the Kanban
+ * tab, so no provider is hardcoded on either side. Each provider has its own
+ * table; dsh stays in the legacy `tiers` block for old configs.
  *
  * GET  -> { providerId,
  *           tiers: { fast|balanced|smart: { override, codeDefault, effective,
@@ -30,7 +35,7 @@ export const dynamic = "force-dynamic";
  *           null or "" clears it, an absent field keeps it.
  *   An absent tier key keeps the whole tier. Invalid values -> 400, nothing written.
  */
-function buildResponse(locale: string | null, settings?: KanbanModelTierSettings) {
+function buildResponse(locale: string | null, providerId: string, settings?: KanbanModelTierSettings) {
   const specialists = loadSpecialistsSync(locale || undefined).flatMap((specialist) => {
     const tier = modelTierToKey(specialist.defaultModelTier);
     if (!tier) return [];
@@ -42,8 +47,8 @@ function buildResponse(locale: string | null, settings?: KanbanModelTierSettings
     }];
   });
   return {
-    providerId: KANBAN_MODEL_TIER_PROVIDER_ID,
-    tiers: describeKanbanModelTiers(settings),
+    providerId,
+    tiers: describeKanbanModelTiers(settings, providerId),
     specialists,
   };
 }
@@ -63,8 +68,16 @@ function applyField(current: string | undefined, update: FieldUpdate): string | 
   return undefined;
 }
 
+function resolveProviderId(request: NextRequest): string | null {
+  const raw = request.nextUrl.searchParams.get("provider")?.trim();
+  if (!raw) return null;
+  return isValidKanbanTierProviderId(raw) ? raw : null;
+}
+
 export async function GET(request: NextRequest) {
-  return NextResponse.json(buildResponse(request.nextUrl.searchParams.get("locale")));
+  const providerId = resolveProviderId(request);
+  if (!providerId) return NextResponse.json({ error: "Invalid provider" }, { status: 400 });
+  return NextResponse.json(buildResponse(request.nextUrl.searchParams.get("locale"), providerId));
 }
 
 export async function PUT(request: NextRequest) {
@@ -78,7 +91,9 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ error: "Body must be an object" }, { status: 400 });
   }
 
-  const current = readKanbanModelTierSettings();
+  const providerId = resolveProviderId(request);
+  if (!providerId) return NextResponse.json({ error: "Invalid provider" }, { status: 400 });
+  const current = readKanbanModelTierSettings(providerId);
   const next: KanbanModelTierSettings = { ...current };
   for (const key of KANBAN_MODEL_TIER_KEYS) {
     if (!(key in body)) continue;
@@ -100,6 +115,6 @@ export async function PUT(request: NextRequest) {
     };
   }
 
-  const saved = writeKanbanModelTierSettings(next);
-  return NextResponse.json(buildResponse(request.nextUrl.searchParams.get("locale"), saved));
+  const saved = writeKanbanModelTierSettings(next, providerId);
+  return NextResponse.json(buildResponse(request.nextUrl.searchParams.get("locale"), providerId, saved));
 }

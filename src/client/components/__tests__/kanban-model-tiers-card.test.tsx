@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { KanbanModelTiersCard } from "../kanban-model-tiers-card";
 import en from "../../../i18n/locales/en";
 import zh from "../../../i18n/locales/zh";
 import { resetKanbanModelTiersCache } from "../../kanban-model-tiers/use-kanban-model-tiers";
+import { KANBAN_BOARD_CONTEXT_EVENT, KANBAN_BOARD_CONTEXT_STORAGE_KEY } from "../../kanban-model-tiers/kanban-board-provider";
 import { resetModelEffortChoicesCache } from "../../model-effort/use-model-effort-choices";
 
 const mv = (provider: string, model: string) => JSON.stringify([provider, model]);
@@ -34,9 +35,33 @@ const configOptions = {
     ],
   }],
 };
+
+const opencodeConfigOptions = {
+  configOptions: [{
+    id: "model",
+    currentValue: "opencode-go/glm-5.3",
+    options: [{
+      group: "opencode-go",
+      name: "OpenCode Go",
+      options: [
+        { value: "opencode-go/glm-5.3", name: "GLM-5.3" },
+        { value: "opencode-go/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" },
+      ],
+    }],
+  }, {
+    id: "effort",
+    currentValue: "max",
+    options: [
+      { value: "", name: "Default" },
+      { value: "high", name: "High" },
+      { value: "max", name: "Max" },
+    ],
+  }],
+};
+
 const effort = (value: string | null) => ({ override: value, effective: value });
-const tiers = (smart: string | null, smartEffort: string | null = null, fastEffort: string | null = null) => ({
-  providerId: "dsh",
+const tiers = (providerId: string, smart: string | null, smartEffort: string | null = null, fastEffort: string | null = null) => ({
+  providerId,
   tiers: {
     fast: { override: null, codeDefault: "claude-opus-5-5", effective: "claude-opus-5-5", reasoningEffort: effort(fastEffort) },
     balanced: { override: null, codeDefault: "claude-opus-5-5", effective: "claude-opus-5-5", reasoningEffort: effort(null) },
@@ -62,13 +87,25 @@ describe("KanbanModelTiersCard", () => {
   let stored: { smart: string | null; smartEffort: string | null; fastEffort: string | null };
 
   beforeEach(() => {
+    window.localStorage.clear();
+    window.localStorage.setItem(KANBAN_BOARD_CONTEXT_STORAGE_KEY, JSON.stringify({
+      workspaceId: "ws-1",
+      boardId: "board-1",
+      boardName: "Local Board",
+      providerId: "dsh",
+      updatedAt: Date.now(),
+    }));
     stored = { smart: null, smartEffort: null, fastEffort: null };
     resetKanbanModelTiersCache();
     resetModelEffortChoicesCache();
     fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes("/providers/dsh/config-options")) return json(configOptions);
+      const provider = new URL(url, "http://localhost").searchParams.get("provider") ?? "dsh";
+      if (url.includes("/config-options")) return json(url.includes("/providers/opencode/") ? opencodeConfigOptions : configOptions);
       if (url.includes("/kanban/model-tiers")) {
+        if (provider === "opencode") {
+          return json(tiers("opencode", "opencode-go/glm-5.3", "max", null));
+        }
         if (init?.method === "PUT") {
           const body = JSON.parse(String(init.body)) as Record<string, unknown>;
           const smart = body.smart;
@@ -78,7 +115,7 @@ describe("KanbanModelTiersCard", () => {
             stored.smart = (smart as string | null) ?? null;
           }
         }
-        return json(tiers(stored.smart, stored.smartEffort, stored.fastEffort));
+        return json(tiers("dsh", stored.smart, stored.smartEffort, stored.fastEffort));
       }
       throw new Error(`unexpected ${url}`);
     });
@@ -244,5 +281,32 @@ describe("KanbanModelTiersCard", () => {
     const grid = screen.getByTestId("kanban-model-tiers-grid");
     expect(grid.className).not.toContain("md:grid-cols-3");
     expect(grid.className).toContain("xl:grid-cols-3");
+  });
+
+  it("follows the board executor and writes only that executor's table", async () => {
+    render(<KanbanModelTiersCard />);
+    const select = await screen.findByTestId("kanban-model-tier-smart-select") as HTMLSelectElement;
+    await waitFor(() => expect(select.value).toBe(""));
+
+    window.localStorage.setItem(KANBAN_BOARD_CONTEXT_STORAGE_KEY, JSON.stringify({
+      workspaceId: "ws-1",
+      boardId: "board-2",
+      boardName: "OpenCode Board",
+      providerId: "opencode",
+      updatedAt: Date.now(),
+    }));
+    act(() => window.dispatchEvent(new CustomEvent(KANBAN_BOARD_CONTEXT_EVENT)));
+
+    const card = screen.getByTestId("kanban-model-tiers-card");
+    await waitFor(() => expect(card.getAttribute("data-provider")).toBe("opencode"));
+    await waitFor(() => expect(card.getAttribute("data-provider-source")).toBe("board"));
+    await waitFor(() => expect(select.value).toBe("opencode-go/glm-5.3"));
+    expect(screen.getByTestId("kanban-model-tiers-board").textContent).toContain("OpenCode Board");
+
+    fireEvent.change(select, { target: { value: "opencode-go/deepseek-v4.1-flash" } });
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PUT")).toBe(true));
+    const put = fetchMock.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "PUT")!;
+    expect(String(put[0])).toContain("provider=opencode");
+    expect(JSON.parse(String((put[1] as RequestInit).body))).toEqual({ smart: "opencode-go/deepseek-v4.1-flash" });
   });
 });

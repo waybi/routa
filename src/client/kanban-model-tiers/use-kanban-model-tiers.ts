@@ -2,8 +2,11 @@
 
 /**
  * Client side of GET/PUT /api/kanban/model-tiers: the global per-tier default
- * models and reasoning efforts for DSH lane agents. One request per page load is shared by the
- * settings card and the Kanban settings modal hints.
+ * models and reasoning efforts for lane agents. One request per page load is shared by the
+ * settings card and the Kanban settings modal hints; `provider` selects the
+ * lane whose table is read. There is deliberately no default provider: the
+ * card passes the board executor, so changing the board changes both the
+ * values shown and the table saved.
  */
 import { useCallback, useEffect, useState } from "react";
 
@@ -40,7 +43,7 @@ export interface KanbanModelTiersData {
   specialists: Array<{ id: string; name: string; tier: KanbanModelTierKey; model?: string }>;
 }
 
-// Keyed by specialist locale (only specialist names differ between locales).
+// Keyed by specialist locale + provider (names differ by locale, tiers by provider).
 const sharedRequests = new Map<string, Promise<KanbanModelTiersData>>();
 
 /** Test hook: forget the cached responses. */
@@ -53,8 +56,10 @@ export function toSpecialistLocale(locale: string | undefined): string {
   return locale === "zh" ? "zh-CN" : "en";
 }
 
-function tiersPath(locale: string): string {
-  return resolveApiPath(`/kanban/model-tiers?locale=${encodeURIComponent(locale)}`);
+function tiersPath(locale: string, providerId: string): string {
+  return resolveApiPath(
+    `/kanban/model-tiers?locale=${encodeURIComponent(locale)}&provider=${encodeURIComponent(providerId)}`,
+  );
 }
 
 async function readJson(response: Response): Promise<KanbanModelTiersData> {
@@ -65,28 +70,33 @@ async function readJson(response: Response): Promise<KanbanModelTiersData> {
   return body as KanbanModelTiersData;
 }
 
-function loadKanbanModelTiers(locale: string): Promise<KanbanModelTiersData> {
-  const cached = sharedRequests.get(locale);
+function loadKanbanModelTiers(locale: string, providerId: string): Promise<KanbanModelTiersData> {
+  const key = `${locale}|${providerId}`;
+  const cached = sharedRequests.get(key);
   if (cached) return cached;
-  const request = desktopAwareFetch(tiersPath(locale), { cache: "no-store" })
+  const request = desktopAwareFetch(tiersPath(locale, providerId), { cache: "no-store" })
     .then(readJson)
     .catch((error: unknown) => {
-      sharedRequests.delete(locale);
+      sharedRequests.delete(key);
       throw error;
     });
-  sharedRequests.set(locale, request);
+  sharedRequests.set(key, request);
   return request;
 }
 
-async function putKanbanModelTiers(body: unknown, locale: string): Promise<KanbanModelTiersData> {
-  const data = await desktopAwareFetch(tiersPath(locale), {
+async function putKanbanModelTiers(
+  body: unknown,
+  locale: string,
+  providerId: string,
+): Promise<KanbanModelTiersData> {
+  const data = await desktopAwareFetch(tiersPath(locale, providerId), {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   }).then(readJson);
-  // Other locales only differ in names; drop them so they refetch the new values.
+  // Every locale/provider view may have changed: drop them so they refetch.
   sharedRequests.clear();
-  sharedRequests.set(locale, Promise.resolve(data));
+  sharedRequests.set(`${locale}|${providerId}`, Promise.resolve(data));
   return data;
 }
 
@@ -95,8 +105,9 @@ export function saveKanbanModelTier(
   tier: KanbanModelTierKey,
   model: string | null,
   locale: string,
+  providerId: string,
 ): Promise<KanbanModelTiersData> {
-  return putKanbanModelTiers({ [tier]: model }, locale);
+  return putKanbanModelTiers({ [tier]: model }, locale, providerId);
 }
 
 /** Set (string) or clear (null) a tier's reasoning effort; its model is kept. */
@@ -104,42 +115,97 @@ export function saveKanbanModelTierEffort(
   tier: KanbanModelTierKey,
   reasoningEffort: string | null,
   locale: string,
+  providerId: string,
 ): Promise<KanbanModelTiersData> {
-  return putKanbanModelTiers({ [tier]: { reasoningEffort } }, locale);
+  return putKanbanModelTiers({ [tier]: { reasoningEffort } }, locale, providerId);
 }
 
-export function useKanbanModelTiers(locale: string): {
+export function useKanbanModelTiers(
+  locale: string,
+  providerId: string | null | undefined,
+): {
   data: KanbanModelTiersData | null;
   error: string | null;
   setData: (data: KanbanModelTiersData) => void;
 } {
-  const [data, setData] = useState<KanbanModelTiersData | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // State carries the provider it belongs to, so a late response for the
+  // previous provider can never render under the new one. Updates happen in
+  // the async callbacks only (no synchronous setState inside the effect).
+  const [state, setState] = useState<{
+    providerId: string | null;
+    data: KanbanModelTiersData | null;
+    error: string | null;
+  }>({ providerId: null, data: null, error: null });
 
   useEffect(() => {
+    if (!providerId) return;
     let active = true;
-    loadKanbanModelTiers(locale).then(
+    loadKanbanModelTiers(locale, providerId).then(
       (next) => {
-        if (active) setData(next);
+        if (active) setState({ providerId, data: next, error: null });
       },
       (reason: unknown) => {
-        if (active) setError(reason instanceof Error ? reason.message : String(reason));
+        if (!active) return;
+        setState({
+          providerId,
+          data: null,
+          error: reason instanceof Error ? reason.message : String(reason),
+        });
       },
     );
     return () => {
       active = false;
     };
-  }, [locale]);
+  }, [locale, providerId]);
 
   const replace = useCallback((next: KanbanModelTiersData) => {
-    setData(next);
-    setError(null);
+    setState({ providerId: next.providerId, data: next, error: null });
   }, []);
 
-  return { data, error, setData: replace };
+  const current = providerId && state.providerId === providerId ? state : null;
+  return { data: current?.data ?? null, error: current?.error ?? null, setData: replace };
 }
 
-/** Lane models: the whitelisted DSH groups, plus every Routa-owned custom alias. */
+/**
+ * Tier data for several providers at once, used by the Kanban settings modal:
+ * each step may target a different provider, and its "follow default" hint
+ * must quote that provider's own tier table.
+ */
+export function useKanbanModelTiersForProviders(
+  locale: string,
+  providerIds: Array<string | null | undefined>,
+): Record<string, KanbanModelTiersData> {
+  const [byProvider, setByProvider] = useState<Record<string, KanbanModelTiersData>>({});
+  const providerKey = Array.from(new Set(providerIds.filter((id): id is string => Boolean(id)))).sort().join("\n");
+
+  useEffect(() => {
+    const ids = providerKey ? providerKey.split("\n") : [];
+    if (ids.length === 0) return;
+    let active = true;
+    for (const providerId of ids) {
+      void loadKanbanModelTiers(locale, providerId).then(
+        (next) => {
+          if (!active) return;
+          setByProvider((current) => (
+            current[providerId]?.providerId === next.providerId
+              ? current
+              : { ...current, [providerId]: next }
+          ));
+        },
+        () => {
+          // Missing data simply suppresses the hint for that provider.
+        },
+      );
+    }
+    return () => {
+      active = false;
+    };
+  }, [locale, providerKey]);
+
+  return byProvider;
+}
+
+/** Lane models: the current provider groups, plus every Routa-owned custom alias. */
 export function filterLaneModelChoices(models: ModelEffortChoice[] | undefined): ModelEffortChoice[] {
   return (models ?? []).filter((choice) => (
     choice.source === "custom"

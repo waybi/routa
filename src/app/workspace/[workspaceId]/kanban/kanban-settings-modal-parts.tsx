@@ -674,7 +674,7 @@ export function ColumnAutomationWorkspace({
     resolveModelOptionsProviderId(step.providerId, autoProviderId)
   ));
   const modelEffortChoices = useModelEffortChoices(stepOptionsProviderIds);
-  const stepDefaultModelHint = useStepDefaultModelHint();
+  const stepDefaultModelHint = useStepDefaultModelHint([autoProviderId, ...stepOptionsProviderIds]);
   const renderStepModelEffort = (
     step: KanbanAutomationStep | undefined,
     index: number,
