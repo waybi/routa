@@ -123,7 +123,9 @@ export type TaskLaneSessionRecoveryReason =
    */
   | "rate_limited"
   /** The user pressed rerun (PATCH retryTrigger); a new run of the lane, not a failure, never counted against retry budgets. */
-  | "manual_rerun";
+  | "manual_rerun"
+  /** The card exceeded its single-card wall-clock budget and was moved to Blocked. */
+  | "wall_clock_budget";
 
 export type TaskLaneHandoffRequestType =
   | "environment_preparation"

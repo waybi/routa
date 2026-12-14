@@ -169,4 +169,71 @@ describe("AgentTools.updateTask review verdict convergence", () => {
 
     expect(transitions).toHaveLength(0);
   });
+
+  it("short-circuits intermediate QA NOT_APPROVED to dev without starting Review Guard", async () => {
+    const { eventBus, taskStore, boardStore, tools } = await setup();
+    const task = createTask({
+      id: "task-qa-reject",
+      title: "Rejected by QA Frontend",
+      objective: "Must return to dev immediately without triggering Review Guard",
+      workspaceId: "ws-1",
+      boardId: "board-1",
+      columnId: "review",
+      status: TaskStatus.REVIEW_REQUIRED,
+    });
+    task.assignedSpecialistId = "kanban-qa-frontend";
+    task.assignedSpecialistName = "QA Frontend";
+    task.triggerSessionId = "qa-1";
+    task.sessionIds = ["qa-1"];
+    task.laneSessions = [lane("qa-1", "review", "running", 0)];
+    await taskStore.save(task);
+
+    const createSession = vi.fn().mockResolvedValue("dev-retry-1");
+    const orchestrator = new KanbanWorkflowOrchestrator(eventBus, boardStore, taskStore, createSession);
+    orchestrator.start();
+
+    const events: AgentEvent[] = [];
+    eventBus.on("reject-listener", (event) => {
+      if (event.type === AgentEventType.COLUMN_TRANSITION || event.type === AgentEventType.AGENT_COMPLETED) {
+        events.push(event);
+      }
+    });
+
+    const result = await tools.updateTask({
+      taskId: task.id,
+      updates: { verificationVerdict: "NOT_APPROVED", verificationReport: "UI regression found" },
+      agentId: "qa-1",
+      sessionId: "qa-1",
+    });
+
+    expect(result.success).toBe(true);
+    expect((await taskStore.get(task.id))?.columnId).toBe("dev");
+    expect(events.map((e) => e.type)).toEqual([AgentEventType.COLUMN_TRANSITION]);
+    expect(events[0].data).toMatchObject({
+      cardId: task.id,
+      fromColumnId: "review",
+      toColumnId: "dev",
+    });
+    expect(createSession).not.toHaveBeenCalledWith(expect.objectContaining({
+      columnId: "review",
+      stepIndex: 1,
+    }));
+    orchestrator.stop();
+  });
+
+  it("rejects stale sessionId mutations on updateTask", async () => {
+    const { taskStore, tools, taskId } = await setup();
+    const result = await tools.updateTask({
+      taskId,
+      updates: { verificationVerdict: "NOT_APPROVED", verificationReport: "Stale verdict" },
+      agentId: "qa-1",
+      sessionId: "qa-1",
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("Stale session");
+    const saved = await taskStore.get(taskId);
+    expect(saved?.columnId).toBe("review");
+    expect(saved?.verificationVerdict).toBeUndefined();
+  });
 });

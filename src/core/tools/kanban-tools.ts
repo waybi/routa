@@ -302,10 +302,34 @@ export class KanbanTools {
     cardId: string;
     targetColumnId: string;
     position?: number;
+    sessionId?: string;
   }): Promise<ToolResult> {
     const task = await this.taskStore.get(params.cardId);
     if (!task) {
       return errorResult(`Card not found: ${params.cardId}`);
+    }
+
+    if (params.sessionId) {
+      if (task.triggerSessionId && params.sessionId !== task.triggerSessionId) {
+        return errorResult(
+          `Stale session lease: session ${params.sessionId} is no longer the active session for card ${params.cardId} ` +
+          `(active triggerSessionId: ${task.triggerSessionId}).`,
+        );
+      }
+      if (!task.triggerSessionId) {
+        const callerLaneSession = getTaskLaneSession(task, params.sessionId);
+        if (
+          callerLaneSession
+          && (
+            callerLaneSession.status !== "running"
+            || (callerLaneSession.columnId && task.columnId && callerLaneSession.columnId !== task.columnId)
+          )
+        ) {
+          return errorResult(
+            `Stale session lease: session ${params.sessionId} is no longer active in column ${task.columnId ?? "unknown"} for card ${params.cardId}.`,
+          );
+        }
+      }
     }
 
     if (!task.boardId) {

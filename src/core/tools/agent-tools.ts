@@ -144,8 +144,12 @@ function shouldEmitSyntheticCompletion(params: {
   task: Task;
   agentId: string;
   targetColumnId: string | undefined;
+  suppressReviewRejection?: boolean;
 }) {
-  const { task, agentId, targetColumnId } = params;
+  const { task, agentId, targetColumnId, suppressReviewRejection } = params;
+  if (suppressReviewRejection) {
+    return undefined;
+  }
   const laneSession = resolveSyntheticCompletionLaneSession(task, agentId, targetColumnId);
   if (!laneSession) {
     return undefined;
@@ -164,7 +168,7 @@ function shouldEmitSyntheticCompletion(params: {
   if (
     laneSession.columnId === "review"
     && laneSession.role === "GATE"
-    && task.verificationVerdict
+    && task.verificationVerdict === "APPROVED"
     && task.verificationReport?.trim()
   ) {
     return {
@@ -875,6 +879,34 @@ export class AgentTools {
       return errorResult(`Task not found: ${taskId}`);
     }
 
+    const touchesWorkflowFields =
+      updates.status !== undefined
+      || updates.completionSummary !== undefined
+      || updates.verificationVerdict !== undefined
+      || updates.verificationReport !== undefined;
+    if (sessionId && touchesWorkflowFields) {
+      if (task.triggerSessionId && sessionId !== task.triggerSessionId) {
+        return errorResult(
+          `Stale session lease: session ${sessionId} is no longer the active session for task ${taskId} ` +
+          `(active triggerSessionId: ${task.triggerSessionId}).`,
+        );
+      }
+      if (!task.triggerSessionId) {
+        const callerLaneSession = getTaskLaneSession(task, sessionId);
+        if (
+          callerLaneSession
+          && (
+            callerLaneSession.status !== "running"
+            || (callerLaneSession.columnId && task.columnId && callerLaneSession.columnId !== task.columnId)
+          )
+        ) {
+          return errorResult(
+            `Stale session lease: session ${sessionId} is no longer active in column ${task.columnId ?? "unknown"} for task ${taskId}.`,
+          );
+        }
+      }
+    }
+
     // If expectedVersion is provided and the store supports atomicUpdate, use it
     // Otherwise, fall back to read-modify-write
     const currentVersion = (task as Task & { version?: number }).version ?? 1;
@@ -965,10 +997,15 @@ export class AgentTools {
       source: "agent",
     });
 
+    const suppressReviewRejection = Boolean(
+      convergenceTransition
+      && (task.verificationVerdict === "NOT_APPROVED" || task.verificationVerdict === "BLOCKED"),
+    );
     const syntheticCompletion = shouldEmitSyntheticCompletion({
       task,
       agentId,
       targetColumnId: originalColumnId,
+      suppressReviewRejection,
     });
     if (syntheticCompletion) {
       this.eventBus.emit({

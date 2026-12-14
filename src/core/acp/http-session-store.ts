@@ -270,8 +270,13 @@ class HttpSessionStore {
     if (!this.agentEventBridges.has(record.sessionId)) {
       const bridge = new AgentEventBridge(record.sessionId);
       this.agentEventBridges.set(record.sessionId, bridge);
-      // Emit agent_started event
+      // Emit agent_started event, preserving record.createdAt when valid so
+      // hydrated or backdated sessions do not have their activity clock reset.
       const startedEvent = makeStartedEvent(record.sessionId, record.provider ?? "unknown");
+      const parsedCreatedAt = record.createdAt ? new Date(record.createdAt) : undefined;
+      if (parsedCreatedAt && Number.isFinite(parsedCreatedAt.getTime())) {
+        startedEvent.timestamp = parsedCreatedAt;
+      }
       this.dispatchAgentEvent(record.sessionId, startedEvent);
     }
 

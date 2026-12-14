@@ -28,10 +28,11 @@ import {
   isPatchCard,
   resolutionRoundsOf,
 } from "./auto-resolution-record";
+import { isCardRunGuardAttentionReason } from "./card-run-guard";
 
 export const MAIN_PUSHER_SPECIALIST_ID = "kanban-main-pusher";
 
-export type BlockedResolverGate = "rounds" | "patch-chain";
+export type BlockedResolverGate = "rounds" | "patch-chain" | "card-run-guard";
 
 export type BlockedResolverGuardDecision =
   | { gate: "none" }
@@ -105,6 +106,15 @@ export function evaluateBlockedResolverGuard(params: {
   const reason = resolveBlockedAttentionReason(task, blockedColumnId);
   const sessionCount = countResolverSessions(task.laneSessions, blockedColumnId, reason);
   const rounds = resolutionRoundsOf(hydrateTaskComments(task.comments, task.comment), reason, sessionCount);
+  if (isCardRunGuardAttentionReason(reason)) {
+    return {
+      gate: "card-run-guard",
+      reason,
+      rounds,
+      conclusion: task.lastSyncError?.replace(/^attention:[A-Za-z_]+ — /u, "")
+        || `单卡熔断（${reason}），转老板处理`,
+    };
+  }
   if (isPatchCard(task) && hasPushConflictEvidence(task, board, blockedColumnId)) {
     return {
       gate: "patch-chain",

@@ -1203,6 +1203,7 @@ Note: taskId must be a UUID from create_task, not a task name.`,
           cardId: params.cardId,
           targetColumnId: params.targetColumnId,
           position: params.position,
+          sessionId: this.sessionId,
         });
         return this.toMcpResult(result);
       }

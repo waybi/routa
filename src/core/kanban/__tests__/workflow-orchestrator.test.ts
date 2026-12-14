@@ -612,11 +612,27 @@ describe("KanbanWorkflowOrchestrator", () => {
     });
     await taskStore.save(task);
 
+    const callOrder: string[] = [];
+    const killSession = vi.fn(async (sessionId: string) => {
+      callOrder.push(`kill:${sessionId}`);
+    });
+    createSession
+      .mockReset()
+      .mockImplementationOnce(async () => {
+        callOrder.push("create:session-dev-1");
+        return "session-dev-1";
+      })
+      .mockImplementationOnce(async () => {
+        callOrder.push("create:session-dev-2");
+        return "session-dev-2";
+      });
+
     const orchestrator = new KanbanWorkflowOrchestrator(
       eventBus,
       boardStore,
       taskStore,
       createSession,
+      killSession,
     );
     orchestrator.setSendKanbanSessionPrompt((params) => sendKanbanSessionPrompt(params));
     orchestrator.setResolveDevSessionSupervision(async () => ({
@@ -675,13 +691,18 @@ describe("KanbanWorkflowOrchestrator", () => {
       });
       const updatedTask = await taskStore.get(task.id);
       expect(updatedTask?.lastSyncError).toContain("Attempt 2/2");
-      expect(sendKanbanSessionPrompt).toHaveBeenCalledWith(
-        expect.objectContaining({
-          sessionId: "session-dev-1",
-          prompt: expect.stringContaining("acp session id = session-dev-1"),
-        }),
-      );
     });
+    expect(killSession).toHaveBeenCalledWith("session-dev-1");
+    expect(callOrder).toEqual([
+      "create:session-dev-1",
+      "kill:session-dev-1",
+      "create:session-dev-2",
+    ]);
+    expect(sendKanbanSessionPrompt).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: "session-dev-1",
+      }),
+    );
 
     orchestrator.stop();
   });

@@ -31,7 +31,11 @@ import {
 import { buildKanbanWorktreeNaming } from "./worktree-naming";
 import { KanbanSessionQueue } from "./kanban-session-queue";
 import { getKanbanSessionConcurrencyLimit as getBoardSessionConcurrencyLimit } from "./board-session-limits";
-import { getKanbanDevSessionSupervision, getKanbanLaneSessionWatchdog } from "./board-session-supervision";
+import {
+  getKanbanCardRunGuard,
+  getKanbanDevSessionSupervision,
+  getKanbanLaneSessionWatchdog,
+} from "./board-session-supervision";
 import { getKanbanAutoProvider } from "./board-auto-provider";
 import { getLatestLaneSessionForColumn, upsertTaskLaneSession } from "./task-lane-history";
 import { findLiveColumnSession } from "./lane-live-session";
@@ -432,6 +436,48 @@ async function startKanbanTaskSession(
     investValidation: buildTaskInvestValidation(taskForSession),
   };
 
+  // Worktree mutex: before spawning a new ACP session on a worktree, end any
+  // other live session still bound to that same worktree so two agents can
+  // never mutate the same git worktree concurrently.
+  if (nextTask.worktreeId) {
+    const conflictingSessionIds = new Set<string>();
+    const worktree = await system.worktreeStore.get(nextTask.worktreeId);
+    if (worktree?.sessionId) {
+      conflictingSessionIds.add(worktree.sessionId);
+    }
+    if (nextTask.triggerSessionId) {
+      conflictingSessionIds.add(nextTask.triggerSessionId);
+    }
+    for (const laneSession of nextTask.laneSessions ?? []) {
+      if (
+        laneSession.status === "running"
+        && (!laneSession.worktreeId || laneSession.worktreeId === nextTask.worktreeId)
+      ) {
+        conflictingSessionIds.add(laneSession.sessionId);
+      }
+    }
+    for (const otherTask of allBoardTasks) {
+      if (otherTask.id === nextTask.id || otherTask.worktreeId !== nextTask.worktreeId) {
+        continue;
+      }
+      if (otherTask.triggerSessionId) {
+        conflictingSessionIds.add(otherTask.triggerSessionId);
+      }
+      for (const laneSession of otherTask.laneSessions ?? []) {
+        if (laneSession.status === "running") {
+          conflictingSessionIds.add(laneSession.sessionId);
+        }
+      }
+    }
+    if (conflictingSessionIds.size > 0) {
+      await endKanbanTaskSessions(
+        system,
+        [...conflictingSessionIds],
+        `before starting new session on worktree ${nextTask.worktreeId}`,
+      );
+    }
+  }
+
   const { getInternalApiOrigin, triggerAssignedTaskAgent } = await import("./agent-trigger");
   const triggerResult = await triggerAssignedTaskAgent({
     origin: getInternalApiOrigin(),
@@ -709,6 +755,10 @@ export function startWorkflowOrchestrator(system: RoutaSystem): void {
   orchestrator.setResolveLaneSessionWatchdog(async ({ workspaceId, boardId }) => {
     const workspace = await system.workspaceStore.get(workspaceId);
     return getKanbanLaneSessionWatchdog(workspace?.metadata, boardId);
+  });
+  orchestrator.setResolveCardRunGuard(async ({ workspaceId, boardId }) => {
+    const workspace = await system.workspaceStore.get(workspaceId);
+    return getKanbanCardRunGuard(workspace?.metadata, boardId);
   });
   orchestrator.setSendKanbanSessionPrompt((params) => sendPromptToKanbanSession(system, {
     workspaceId: params.workspaceId,

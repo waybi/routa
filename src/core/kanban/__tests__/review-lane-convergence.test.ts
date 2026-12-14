@@ -58,7 +58,7 @@ describe("review lane convergence", () => {
     expect(resolveReviewLaneConvergenceTarget(task, board.columns)).toBe("done");
   });
 
-  it("does not converge while the review lane still has a pending next step", () => {
+  it("does not converge an APPROVED verdict while the review lane still has a pending next step", () => {
     const board = createKanbanBoard({
       id: "board-review-2",
       workspaceId: "default",
@@ -89,13 +89,64 @@ describe("review lane convergence", () => {
           },
         },
         { id: "done", name: "Done", stage: "done", position: 2 },
+        { id: "blocked", name: "Blocked", stage: "blocked", position: 3 },
       ],
     });
 
     const task = createTask({
       id: "task-review-2",
-      title: "Fail intermediate QA",
+      title: "Approve intermediate QA",
       objective: "Keep review lane alive while Review Guard is still pending",
+      workspaceId: "default",
+      boardId: board.id,
+      columnId: "review",
+    });
+    task.assignedSpecialistId = "kanban-qa-frontend";
+    task.assignedSpecialistName = "QA Frontend";
+    task.verificationVerdict = VerificationVerdict.APPROVED;
+
+    expect(resolveReviewLaneConvergenceTarget(task, board.columns)).toBeUndefined();
+  });
+
+  it("short-circuits NOT_APPROVED and BLOCKED immediately even with pending review steps", () => {
+    const board = createKanbanBoard({
+      id: "board-review-3",
+      workspaceId: "default",
+      name: "Board",
+      columns: [
+        { id: "dev", name: "Dev", stage: "dev", position: 0 },
+        {
+          id: "review",
+          name: "Review",
+          stage: "review",
+          position: 1,
+          automation: {
+            enabled: true,
+            steps: [
+              {
+                id: "qa-frontend",
+                role: "GATE",
+                specialistId: "kanban-qa-frontend",
+                specialistName: "QA Frontend",
+              },
+              {
+                id: "review-guard",
+                role: "GATE",
+                specialistId: "kanban-review-guard",
+                specialistName: "Review Guard",
+              },
+            ],
+          },
+        },
+        { id: "done", name: "Done", stage: "done", position: 2 },
+        { id: "blocked", name: "Blocked", stage: "blocked", position: 3 },
+      ],
+    });
+
+    const task = createTask({
+      id: "task-review-3",
+      title: "Reject intermediate QA",
+      objective: "Return card to dev immediately on NOT_APPROVED",
       workspaceId: "default",
       boardId: board.id,
       columnId: "review",
@@ -104,6 +155,9 @@ describe("review lane convergence", () => {
     task.assignedSpecialistName = "QA Frontend";
     task.verificationVerdict = VerificationVerdict.NOT_APPROVED;
 
-    expect(resolveReviewLaneConvergenceTarget(task, board.columns)).toBeUndefined();
+    expect(resolveReviewLaneConvergenceTarget(task, board.columns)).toBe("dev");
+
+    task.verificationVerdict = VerificationVerdict.BLOCKED;
+    expect(resolveReviewLaneConvergenceTarget(task, board.columns)).toBe("blocked");
   });
 });

@@ -38,21 +38,25 @@ export function resolveReviewLaneConvergenceTarget(
     return undefined;
   }
 
+  // Rejection verdicts short-circuit multi-step review lanes immediately so
+  // later review steps (e.g. Review Guard) are not run on an already-rejected card.
+  if (task.verificationVerdict === "NOT_APPROVED") {
+    return resolveColumnIdForStage(boardColumns, "dev") ?? "dev";
+  }
+  if (task.verificationVerdict === "BLOCKED") {
+    return resolveColumnIdForStage(boardColumns, "blocked") ?? "blocked";
+  }
+
   const laneAutomationState = resolveCurrentLaneAutomationState(task, boardColumns);
   if (laneAutomationState.hasRemainingSteps) {
     return undefined;
   }
 
-  switch (task.verificationVerdict) {
-    case "APPROVED":
-      return resolveColumnIdForStage(boardColumns, "done") ?? "done";
-    case "NOT_APPROVED":
-      return resolveColumnIdForStage(boardColumns, "dev") ?? "dev";
-    case "BLOCKED":
-      return resolveColumnIdForStage(boardColumns, "blocked") ?? "blocked";
-    default:
-      return undefined;
+  if (task.verificationVerdict === "APPROVED") {
+    return resolveColumnIdForStage(boardColumns, "done") ?? "done";
   }
+
+  return undefined;
 }
 
 /**

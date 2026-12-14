@@ -644,4 +644,84 @@ describe("workflow orchestrator singleton prompt path", () => {
       expect((await system.taskStore.get(card.id))?.lastSyncError).toBeUndefined();
     });
   });
+
+  it("ends conflicting sessions bound to the same worktree before starting a new session", async () => {
+    const system = createInMemorySystem();
+    const board = createKanbanBoard({
+      id: "board-wt-mutex",
+      workspaceId: "default",
+      name: "Board",
+      isDefault: true,
+      columns: [
+        { id: "dev", name: "Dev", position: 0, stage: "dev" },
+        { id: "review", name: "Review", position: 1, stage: "review" },
+      ],
+    });
+    await system.kanbanBoardStore.save(board);
+    await system.codebaseStore.add(createCodebase({
+      id: "repo-wt",
+      workspaceId: "default",
+      repoPath: "/tmp/repos/wt",
+      branch: "main",
+      isDefault: true,
+    }));
+    await system.worktreeStore.add({
+      id: "wt-shared",
+      codebaseId: "repo-wt",
+      workspaceId: "default",
+      worktreePath: "/tmp/worktrees/shared",
+      branch: "issue/shared",
+      baseBranch: "main",
+      status: "active",
+      sessionId: "session-review-old",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const task = createTask({
+      id: "task-wt-mutex",
+      title: "Mutate shared worktree safely",
+      objective: "Ensure review session is killed before dev starts on same worktree",
+      workspaceId: "default",
+      boardId: board.id,
+      columnId: "dev",
+      status: TaskStatus.IN_PROGRESS,
+      worktreeId: "wt-shared",
+    });
+    task.laneSessions = [{
+      sessionId: "session-review-old",
+      worktreeId: "wt-shared",
+      columnId: "review",
+      status: "running",
+      startedAt: "2026-04-09T00:00:00.000Z",
+    }];
+    await system.taskStore.save(task);
+
+    const callOrder: string[] = [];
+    const orchestrator = getWorkflowOrchestrator(system);
+    const endSpy = vi.spyOn(orchestrator, "endTaskSessions").mockImplementation(async (sessionIds) => {
+      callOrder.push(`end:${sessionIds.join(",")}`);
+    });
+    triggerAssignedTaskAgentMock.mockImplementation(async () => {
+      callOrder.push("trigger:session-dev-new");
+      return { sessionId: "session-dev-new", transport: "acp" };
+    });
+
+    const result = await enqueueKanbanTaskSession(system, {
+      task,
+      expectedColumnId: "dev",
+      ignoreExistingTrigger: true,
+      bypassQueue: true,
+    });
+
+    expect(result).toEqual({ sessionId: "session-dev-new", queued: false, error: undefined });
+    expect(endSpy).toHaveBeenCalledWith(
+      ["session-review-old"],
+      expect.stringContaining("wt-shared"),
+    );
+    expect(callOrder).toEqual([
+      "end:session-review-old",
+      "trigger:session-dev-new",
+    ]);
+  });
 });

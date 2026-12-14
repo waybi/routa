@@ -1499,4 +1499,76 @@ describe("KanbanTools.deleteCard dependency cleanup", () => {
     const saved = await taskStore.get(task.id);
     expect(saved?.columnId).toBe("todo");
   });
+
+  it("rejects move_card from a stale sessionId that does not own the card lease", async () => {
+    const boardStore = new InMemoryKanbanBoardStore();
+    const taskStore = new InMemoryTaskStore();
+    const tools = new KanbanTools(boardStore, taskStore);
+
+    const board = createKanbanBoard({
+      id: "board-lease",
+      workspaceId: "default",
+      name: "Default Board",
+      isDefault: true,
+      columns: [
+        { id: "dev", name: "Dev", position: 0, stage: "dev" },
+        { id: "review", name: "Review", position: 1, stage: "review" },
+        { id: "done", name: "Done", position: 2, stage: "done" },
+      ],
+    });
+    await boardStore.save(board);
+
+    const task = createTask({
+      id: "task-lease",
+      title: "Lease fenced card",
+      objective: "Only active session can move card",
+      workspaceId: "default",
+      boardId: board.id,
+      columnId: "dev",
+      triggerSessionId: "session-dev-2",
+    });
+    task.laneSessions = [
+      {
+        sessionId: "session-dev-1",
+        columnId: "dev",
+        status: "timed_out",
+        startedAt: "2026-04-09T00:00:00.000Z",
+        completedAt: "2026-04-09T00:10:00.000Z",
+      },
+      {
+        sessionId: "session-dev-2",
+        columnId: "dev",
+        status: "running",
+        startedAt: "2026-04-09T00:11:00.000Z",
+      },
+    ];
+    await taskStore.save(task);
+
+    const staleAttempt = await tools.moveCard({
+      cardId: task.id,
+      targetColumnId: "review",
+      sessionId: "session-dev-1",
+    });
+    expect(staleAttempt.success).toBe(false);
+    expect(staleAttempt.error).toContain("Stale session");
+    expect((await taskStore.get(task.id))?.columnId).toBe("dev");
+
+    const activeAttempt = await tools.moveCard({
+      cardId: task.id,
+      targetColumnId: "review",
+      sessionId: "session-dev-2",
+    });
+    expect(activeAttempt.success).toBe(true);
+    expect((await taskStore.get(task.id))?.columnId).toBe("review");
+
+    // When triggerSessionId is unset, an ended/different-column lane session is also rejected.
+    const endedAttempt = await tools.moveCard({
+      cardId: task.id,
+      targetColumnId: "done",
+      sessionId: "session-dev-1",
+    });
+    expect(endedAttempt.success).toBe(false);
+    expect(endedAttempt.error).toContain("Stale session");
+    expect((await taskStore.get(task.id))?.columnId).toBe("review");
+  });
 });

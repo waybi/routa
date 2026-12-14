@@ -10,6 +10,7 @@ import { getHttpSessionStore } from "../acp/http-session-store";
 import { EventBus, AgentEventType, AgentEvent } from "../events/event-bus";
 import type {
   KanbanAutomationStep,
+  KanbanCardRunGuardConfig,
   KanbanColumnAutomation,
   KanbanColumnStage,
   KanbanDevSessionCompletionRequirement,
@@ -23,7 +24,16 @@ import type { KanbanBoardStore } from "../store/kanban-board-store";
 import type { TaskStore } from "../store/task-store";
 import type { ColumnTransitionData } from "./column-transition";
 import { resolveTransitionAutomation } from "./column-transition";
-import { getDefaultKanbanDevSessionSupervision, getDefaultKanbanLaneSessionWatchdog } from "./board-session-supervision";
+import {
+  getDefaultKanbanCardRunGuard,
+  getDefaultKanbanDevSessionSupervision,
+  getDefaultKanbanLaneSessionWatchdog,
+} from "./board-session-supervision";
+import { blockedColumnOf } from "./attention-to-blocked";
+import {
+  evaluateCardWallClockBudget,
+  evaluateDevReworkCircuitBreaker,
+} from "./card-run-guard";
 import { getTaskLaneSession, markTaskLaneSessionStatus, upsertTaskLaneSession } from "./task-lane-history";
 import { buildLaneSessionBackfill } from "./lane-session-backfill";
 import { isLiveRunningAutomation } from "./lane-live-session";
@@ -315,6 +325,11 @@ export type ResolveLaneSessionWatchdog = (params: {
   stage: KanbanColumnStage;
 }) => Promise<KanbanLaneSessionWatchdog>;
 
+export type ResolveCardRunGuard = (params: {
+  workspaceId: string;
+  boardId: string;
+}) => Promise<KanbanCardRunGuardConfig>;
+
 export type EnsureCompletionFallbackArtifact = (params: {
   task: Task;
   sessionId: string;
@@ -330,6 +345,7 @@ export class KanbanWorkflowOrchestrator {
   private cleanupCardSession?: CleanupCardSession;
   private resolveDevSessionSupervision?: ResolveDevSessionSupervision;
   private resolveLaneSessionWatchdog?: ResolveLaneSessionWatchdog;
+  private resolveCardRunGuard?: ResolveCardRunGuard;
   private sendKanbanSessionPrompt?: SendKanbanSessionPrompt;
   private ensureCompletionFallbackArtifact?: EnsureCompletionFallbackArtifact;
   private watchdogTimer?: ReturnType<typeof setInterval>;
@@ -434,6 +450,11 @@ export class KanbanWorkflowOrchestrator {
   /** Set the resolver for the board's inactivity watchdog on lanes outside Dev */
   setResolveLaneSessionWatchdog(fn: ResolveLaneSessionWatchdog): void {
     this.resolveLaneSessionWatchdog = fn;
+  }
+
+  /** Set the resolver for single-card wall-clock budget and Dev rework circuit breaker */
+  setResolveCardRunGuard(fn: ResolveCardRunGuard): void {
+    this.resolveCardRunGuard = fn;
   }
 
   /** Set the callback used to send a prompt message into a live ACP session */
@@ -550,6 +571,48 @@ export class KanbanWorkflowOrchestrator {
     const automation = resolved.automation;
     const steps = buildAutomationSteps(automation, task);
     if (steps.length === 0) return;
+
+    const cardRunGuard = await this.resolveCardRunGuardConfig(data.workspaceId, data.boardId);
+    const blockedColumnId = blockedColumnOf(board);
+    if (task && targetColumn.stage === "dev" && data.fromColumnId !== targetColumn.id) {
+      const rework = evaluateDevReworkCircuitBreaker({
+        task,
+        devColumnId: targetColumn.id,
+        targetStage: targetColumn.stage,
+        blockedColumnId,
+        config: cardRunGuard,
+      });
+      if (rework.tripped && rework.lastSyncError && rework.conclusion) {
+        await this.tripCardCircuitBreakerToBlocked({
+          task,
+          board,
+          fromColumnId: targetColumn.id,
+          fromColumnName: targetColumn.name,
+          lastSyncError: rework.lastSyncError,
+          conclusion: rework.conclusion,
+        });
+        return;
+      }
+    }
+    if (task) {
+      const wallClock = evaluateCardWallClockBudget({
+        task,
+        stage: targetColumn.stage,
+        blockedColumnId,
+        config: cardRunGuard,
+      });
+      if (wallClock.exceeded && wallClock.lastSyncError && wallClock.conclusion) {
+        await this.tripCardCircuitBreakerToBlocked({
+          task,
+          board,
+          fromColumnId: targetColumn.id,
+          fromColumnName: targetColumn.name,
+          lastSyncError: wallClock.lastSyncError,
+          conclusion: wallClock.conclusion,
+        });
+        return;
+      }
+    }
 
     if (hasExceededNonDevAutomationRepeatLimit(task, targetColumn.id, targetColumn.stage)) {
       if (task) {
@@ -710,6 +773,95 @@ export class KanbanWorkflowOrchestrator {
       console.warn("[WorkflowOrchestrator] Failed to read the lane watchdog config; using the default:", error);
     }
     return watchdog.enabled ? watchdog : undefined;
+  }
+
+  private async resolveCardRunGuardConfig(
+    workspaceId: string,
+    boardId: string,
+  ): Promise<KanbanCardRunGuardConfig> {
+    let config = getDefaultKanbanCardRunGuard();
+    try {
+      config = (await this.resolveCardRunGuard?.({ workspaceId, boardId })) ?? config;
+    } catch (error) {
+      console.warn("[WorkflowOrchestrator] Failed to read card run guard config; using default:", error);
+    }
+    return config;
+  }
+
+  /**
+   * Trips a single-card circuit breaker (wall-clock budget or Dev rework
+   * limit): terminates any active session, records needs_owner, and moves the
+   * card to Blocked when the board has a Blocked column.
+   */
+  private async tripCardCircuitBreakerToBlocked(params: {
+    task: Task;
+    board: { id: string; columns: import("../models/kanban").KanbanColumn[] };
+    fromColumnId: string;
+    fromColumnName: string;
+    lastSyncError: string;
+    conclusion: string;
+    activeSessionId?: string;
+    recoveryReason?: TaskLaneSessionRecoveryReason;
+  }): Promise<void> {
+    const { task, board, fromColumnId, fromColumnName, lastSyncError, conclusion, activeSessionId, recoveryReason } = params;
+    const now = new Date();
+    const sessionToEnd = activeSessionId ?? task.triggerSessionId;
+    if (sessionToEnd) {
+      this.cardEndedSessionIds.add(sessionToEnd);
+      this.teardownSessionIds.add(sessionToEnd);
+      await this.killFailedSession(sessionToEnd);
+      if (getTaskLaneSession(task, sessionToEnd)?.status === "running") {
+        markTaskLaneSessionStatus(task, sessionToEnd, "timed_out");
+        if (recoveryReason) {
+          upsertTaskLaneSession(task, { sessionId: sessionToEnd, recoveryReason });
+        }
+      }
+      if (!task.sessionIds.includes(sessionToEnd)) {
+        task.sessionIds.push(sessionToEnd);
+      }
+    }
+
+    this.activeAutomations.delete(task.id);
+    this.cleanupCardSession?.(task.id);
+
+    const blockedColumnId = blockedColumnOf(board);
+    const blockedColumn = blockedColumnId
+      ? board.columns.find((column) => column.id === blockedColumnId)
+      : undefined;
+
+    task.lastSyncError = lastSyncError;
+    task.triggerSessionId = undefined;
+    task.attentionResolution = {
+      category: "needs_owner",
+      conclusion,
+      resolvedAt: now.toISOString(),
+    };
+    task.updatedAt = now;
+
+    if (blockedColumn && task.columnId !== blockedColumn.id) {
+      task.columnId = blockedColumn.id;
+      task.status = TaskStatus.BLOCKED;
+      await this.taskStore.save(task);
+      this.eventBus.emit({
+        type: AgentEventType.COLUMN_TRANSITION,
+        agentId: "kanban-workflow-orchestrator",
+        workspaceId: task.workspaceId,
+        data: {
+          cardId: task.id,
+          cardTitle: task.title,
+          boardId: board.id,
+          workspaceId: task.workspaceId,
+          fromColumnId,
+          toColumnId: blockedColumn.id,
+          fromColumnName,
+          toColumnName: blockedColumn.name,
+        },
+        timestamp: now,
+      });
+      return;
+    }
+
+    await this.taskStore.save(task);
   }
 
   private async handleAgentCompletion(event: AgentEvent): Promise<void> {
@@ -1137,19 +1289,62 @@ export class KanbanWorkflowOrchestrator {
       const sessionId = automation.sessionId;
       if (automation.signaledSessionIds.has(sessionId)) continue;
 
+      // Single-card wall-clock budget: stop active automation and move to Blocked
+      // even if the agent is still emitting activity.
+      if (automation.stage !== "done" && automation.stage !== "blocked") {
+        try {
+          const [task, board, cardRunGuard] = await Promise.all([
+            this.taskStore.get(automation.cardId),
+            this.kanbanBoardStore.get(automation.boardId),
+            this.resolveCardRunGuardConfig(automation.workspaceId, automation.boardId),
+          ]);
+          if (task && board && task.columnId === automation.columnId) {
+            const wallClock = evaluateCardWallClockBudget({
+              task,
+              stage: automation.stage,
+              blockedColumnId: blockedColumnOf(board),
+              activeAutomationStartedAt: automation.startedAt,
+              config: cardRunGuard,
+              now,
+            });
+            if (wallClock.exceeded && wallClock.lastSyncError && wallClock.conclusion) {
+              sessionStore.markSessionTimedOut(sessionId, wallClock.conclusion);
+              automation.signaledSessionIds.add(sessionId);
+              await this.tripCardCircuitBreakerToBlocked({
+                task,
+                board,
+                fromColumnId: automation.columnId,
+                fromColumnName: automation.columnName,
+                lastSyncError: wallClock.lastSyncError,
+                conclusion: wallClock.conclusion,
+                activeSessionId: sessionId,
+                recoveryReason: "wall_clock_budget",
+              });
+              this.eventBus.emit({
+                type: AgentEventType.AGENT_TIMEOUT,
+                agentId: sessionId,
+                workspaceId: automation.workspaceId,
+                data: {
+                  sessionId,
+                  success: false,
+                  error: wallClock.conclusion,
+                  watchdog: true,
+                  wallClockBudgetExceeded: true,
+                },
+                timestamp: new Date(now),
+              });
+              continue;
+            }
+          }
+        } catch (error) {
+          console.warn(`[WorkflowOrchestrator] Wall-clock guard check failed for card ${automation.cardId}:`, error);
+        }
+      }
+
       const sessionRecord = sessionStore.getSession(sessionId);
       if (recovery && sessionRecord?.acpStatus === "error") {
         automation.signaledSessionIds.add(sessionId);
-        void this.notifyKanbanAgent({
-          workspaceId: automation.workspaceId,
-          sessionId,
-          cardId: automation.cardId,
-          cardTitle: automation.cardTitle,
-          boardId: automation.boardId,
-          columnId: automation.columnId,
-          reason: sessionRecord.acpError ?? "ACP session entered error state.",
-          mode: automation.supervision.mode,
-        });
+        await this.killFailedSession(sessionId);
         this.eventBus.emit({
           type: AgentEventType.AGENT_FAILED,
           agentId: sessionId,
@@ -1180,21 +1375,11 @@ export class KanbanWorkflowOrchestrator {
       const reason = `No ACP activity for ${timeoutMinutes} minutes.`;
       sessionStore.markSessionTimedOut(sessionId, reason);
       automation.signaledSessionIds.add(sessionId);
-      if (recovery) {
-        // Outside Dev nothing is retried, so the silent agent is not asked to continue.
-        void this.notifyKanbanAgent({
-          workspaceId: automation.workspaceId,
-          sessionId,
-          cardId: automation.cardId,
-          cardTitle: automation.cardTitle,
-          boardId: automation.boardId,
-          columnId: automation.columnId,
-          reason,
-          mode: automation.supervision.mode,
-        });
-      }
-      // handleAgentCompletion records the step as timed_out, ends its process
-      // and the board queue frees its slot on this event.
+      // Kill the timed-out session process before emitting AGENT_TIMEOUT so
+      // recovery spawns a replacement strictly after the old process is ended,
+      // and never prompts/resurrects the timed-out session.
+      await this.killFailedSession(sessionId);
+      // handleAgentCompletion records the step as timed_out and frees its slot.
       this.eventBus.emit({
         type: AgentEventType.AGENT_TIMEOUT,
         agentId: sessionId,
@@ -1307,6 +1492,33 @@ export class KanbanWorkflowOrchestrator {
     // Without a fresh read (it threw) the earlier copy is saved as before.
     adoptFreshCard(task, guard.fresh ?? task, automation.sessionId, undefined);
     await this.taskStore.save(task);
+
+    if (automation.stage !== "done" && automation.stage !== "blocked") {
+      const [board, cardRunGuard] = await Promise.all([
+        this.kanbanBoardStore.get(automation.boardId),
+        this.resolveCardRunGuardConfig(automation.workspaceId, automation.boardId),
+      ]);
+      if (board) {
+        const wallClock = evaluateCardWallClockBudget({
+          task,
+          stage: automation.stage,
+          blockedColumnId: blockedColumnOf(board),
+          activeAutomationStartedAt: automation.startedAt,
+          config: cardRunGuard,
+        });
+        if (wallClock.exceeded && wallClock.lastSyncError && wallClock.conclusion) {
+          await this.tripCardCircuitBreakerToBlocked({
+            task,
+            board,
+            fromColumnId: automation.columnId,
+            fromColumnName: automation.columnName,
+            lastSyncError: wallClock.lastSyncError,
+            conclusion: wallClock.conclusion,
+          });
+          return "skipped";
+        }
+      }
+    }
 
     this.cleanupCardSession?.(cardId);
 

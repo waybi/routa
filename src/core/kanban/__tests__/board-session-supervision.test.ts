@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   getDefaultKanbanDevSessionSupervision,
+  getKanbanCardRunGuard,
   getKanbanDevSessionSupervision,
   getKanbanLaneSessionWatchdog,
+  setKanbanCardRunGuard,
   setKanbanDevSessionSupervision,
   setKanbanLaneSessionWatchdog,
 } from "../board-session-supervision";
@@ -68,5 +70,37 @@ describe("board-session-supervision", () => {
       inactivityTimeoutMinutes: 240,
     });
     expect(getKanbanLaneSessionWatchdog(metadata, "board-2").enabled).toBe(true);
+  });
+
+  it("defaults the card run guard to 120 minutes / 2 Dev rounds and reads board overrides", () => {
+    expect(getKanbanCardRunGuard(undefined, "board-1")).toEqual({
+      enabled: true,
+      wallClockLimitMinutes: 120,
+      maxDevReworkRounds: 2,
+    });
+    expect(getKanbanCardRunGuard({
+      "kanbanCardRunGuard:board-1": "not-json",
+    }, "board-1")).toEqual({
+      enabled: true,
+      wallClockLimitMinutes: 120,
+      maxDevReworkRounds: 2,
+    });
+
+    const metadata = setKanbanCardRunGuard({ unrelated: "value" }, "board-1", {
+      enabled: false,
+      wallClockLimitMinutes: 9999,
+      maxDevReworkRounds: 0,
+    });
+    expect(metadata.unrelated).toBe("value");
+    expect(getKanbanCardRunGuard(metadata, "board-1")).toEqual({
+      enabled: false,
+      wallClockLimitMinutes: 1440,
+      maxDevReworkRounds: 1,
+    });
+    expect(getKanbanCardRunGuard(metadata, "board-2")).toEqual({
+      enabled: true,
+      wallClockLimitMinutes: 120,
+      maxDevReworkRounds: 2,
+    });
   });
 });

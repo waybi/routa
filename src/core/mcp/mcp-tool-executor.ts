@@ -717,6 +717,7 @@ export async function executeMcpTool(
           cardId: args.cardId as string,
           targetColumnId: args.targetColumnId as string,
           position: args.position as number | undefined,
+          sessionId: args.sessionId as string | undefined,
         })
       );
     case "update_card":

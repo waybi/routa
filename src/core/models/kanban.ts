@@ -78,6 +78,19 @@ export interface KanbanLaneSessionWatchdog {
   inactivityTimeoutMinutes: number;
 }
 
+/**
+ * Single-card wall-clock budget and Dev rework-round circuit breaker.
+ * When exceeded, the orchestrator stops the card's automation and moves it to
+ * Blocked for owner review instead of letting it run or loop indefinitely.
+ */
+export interface KanbanCardRunGuardConfig {
+  enabled: boolean;
+  /** Maximum wall-clock minutes for a card before automatically moving to Blocked (default: 120). */
+  wallClockLimitMinutes: number;
+  /** Maximum distinct Dev-lane rounds before automatically moving to Blocked (default: 2). */
+  maxDevReworkRounds: number;
+}
+
 export interface KanbanHistoryMemoryPolicy {
   /** Whether cross-task history memory should be injected automatically into new sessions. */
   mode: KanbanHistoryMemoryPolicyMode;
