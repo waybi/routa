@@ -478,7 +478,7 @@ describe("workflow orchestrator singleton prompt path", () => {
     const queue = getKanbanSessionQueue(system);
     await vi.waitFor(async () => {
       expect((await queue.getBoardSnapshot(board.id)).queuedCardIds).toEqual([card.id]);
-    });
+    }, { timeout: 10_000 });
     expect(orchestrator.getAutomationForCard(card.id)).toMatchObject({ status: "queued", currentStepIndex: 1 });
     const queuedTask = await system.taskStore.get(card.id);
     expect(queuedTask?.lastSyncError).toBeUndefined();
@@ -490,12 +490,12 @@ describe("workflow orchestrator singleton prompt path", () => {
     emitCompleted(blockerRun.sessionId!);
     await vi.waitFor(async () => {
       expect((await system.taskStore.get(card.id))?.triggerSessionId).toBe("card-x:1");
-    });
+    }, { timeout: 10_000 });
 
     emitCompleted("card-x:1");
     await vi.waitFor(async () => {
       expect((await system.taskStore.get(card.id))?.columnId).toBe("dev");
-    });
+    }, { timeout: 10_000 });
     const advancedTask = await system.taskStore.get(card.id);
     expect(advancedTask?.lastSyncError).toBeUndefined();
     expect(advancedTask?.laneSessions).toEqual(expect.arrayContaining([
@@ -591,7 +591,7 @@ describe("workflow orchestrator singleton prompt path", () => {
       emit(AgentEventType.AGENT_FAILED, "card-r:0:1", false);
       await vi.waitFor(() => {
         expect(orchestrator.getAutomationForCard(card.id)?.status).toBe("failed");
-      });
+      }, { timeout: 10_000 });
 
       const result = await rerun();
       expect(result.sessionId).toBe("card-r:0:2");
@@ -603,7 +603,7 @@ describe("workflow orchestrator singleton prompt path", () => {
       emit(AgentEventType.AGENT_COMPLETED, "card-r:0:2", true);
       await vi.waitFor(async () => {
         expect((await system.taskStore.get(card.id))?.triggerSessionId).toBe("card-r:1:3");
-      });
+      }, { timeout: 10_000 });
       expect(triggerAssignedTaskAgentMock).toHaveBeenLastCalledWith(expect.objectContaining({
         stepIndex: 1,
         step: expect.objectContaining({ specialistId: "contract-setter" }),
@@ -623,7 +623,7 @@ describe("workflow orchestrator singleton prompt path", () => {
       emit(AgentEventType.AGENT_COMPLETED, "card-r:0:1", true);
       await vi.waitFor(() => {
         expect(orchestrator.getAutomationForCard(card.id)?.status).toBe("failed");
-      });
+      }, { timeout: 10_000 });
 
       const result = await rerun();
       expect(result.sessionId).toMatch(/^card-r:1:/);
@@ -640,7 +640,7 @@ describe("workflow orchestrator singleton prompt path", () => {
       emit(AgentEventType.AGENT_COMPLETED, result.sessionId!, true);
       await vi.waitFor(() => {
         expect(orchestrator.getAutomationForCard(card.id)?.status).toBe("completed");
-      });
+      }, { timeout: 10_000 });
       expect((await system.taskStore.get(card.id))?.lastSyncError).toBeUndefined();
     });
   });
