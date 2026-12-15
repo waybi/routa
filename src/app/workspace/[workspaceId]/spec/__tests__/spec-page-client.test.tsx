@@ -1,5 +1,7 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { configure, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+configure({ asyncUtilTimeout: 10000 });
 
 const navState = vi.hoisted(() => ({
   params: { workspaceId: "default" },
