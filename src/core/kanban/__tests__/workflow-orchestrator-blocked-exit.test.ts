@@ -78,7 +78,7 @@ async function setup() {
         stepIndex: params.stepIndex,
         role: "GATE",
         status: "running",
-        startedAt: "2026-10-24T04:00:00.000Z",
+        startedAt: new Date().toISOString(),
       }];
       await taskStore.save(task);
     }
