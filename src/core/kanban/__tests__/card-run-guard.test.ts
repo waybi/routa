@@ -303,8 +303,10 @@ describe("KanbanWorkflowOrchestrator P1 guards", () => {
       if (event.type === AgentEventType.AGENT_TIMEOUT) timeouts.push(event);
     });
 
+    const sweepCardProcesses = vi.fn().mockResolvedValue(undefined);
     const orchestrator = new KanbanWorkflowOrchestrator(eventBus, boardStore, taskStore, createSession, killSession);
     orchestrator.setCleanupCardSession(cleanupCardSession);
+    orchestrator.setSweepCardProcesses(sweepCardProcesses);
     orchestrator.setResolveDevSessionSupervision(async () => ({
       mode: "watchdog_retry",
       inactivityTimeoutMinutes: 30,
@@ -334,6 +336,10 @@ describe("KanbanWorkflowOrchestrator P1 guards", () => {
     await (orchestrator as unknown as { scanForInactiveSessions: () => Promise<void> }).scanForInactiveSessions();
 
     expect(killSession).toHaveBeenCalledWith("session-dev-active");
+    expect(sweepCardProcesses).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: "session-dev-active",
+      cardId: task.id,
+    }));
     expect(createSession).toHaveBeenCalledTimes(1);
     expect(cleanupCardSession).toHaveBeenCalledWith(task.id);
     expect(timeouts).toHaveLength(1);
@@ -399,6 +405,426 @@ describe("KanbanWorkflowOrchestrator P1 guards", () => {
     expect(saved?.columnId).toBe("blocked");
     expect(saved?.status).toBe(TaskStatus.BLOCKED);
     expect(saved?.lastSyncError).toContain(WALL_CLOCK_BUDGET_ATTENTION_REASON);
+    orchestrator.stop();
+  });
+});
+
+describe("card-run-guard double-layer wall-clock budget", () => {
+  const NOW = Date.parse("2026-12-15T12:00:00.000Z");
+  const legacyConfig = {
+    enabled: true,
+    wallClockLimitMinutes: 120,
+    maxDevReworkRounds: 2,
+  };
+
+  function taskWithSessions(params: {
+    id: string;
+    columnId: string;
+    labels?: string[];
+    sessions: Array<[sessionId: string, columnId: string, minutesAgo: number]>;
+  }) {
+    const task = createTask({
+      id: params.id,
+      title: params.id,
+      objective: "wall clock budget",
+      workspaceId: "default",
+      boardId: "board-1",
+      columnId: params.columnId,
+      labels: params.labels,
+    });
+    task.laneSessions = params.sessions.map(([sessionId, columnId, minutesAgo]) => ({
+      sessionId,
+      columnId,
+      status: "completed",
+      startedAt: new Date(NOW - minutesAgo * MINUTE_MS).toISOString(),
+    }));
+    return task;
+  }
+
+  it("keeps legacy config defaults (120m card / Dev 60m / Review 45m) and flags soft warnings at <=10m remaining", () => {
+    const softTask = taskWithSessions({
+      id: "task-soft",
+      columnId: "dev",
+      sessions: [["todo-1", "todo", 110], ["dev-1", "dev", 2]],
+    });
+    const soft = evaluateCardWallClockBudget({
+      task: softTask,
+      stage: "dev",
+      config: legacyConfig,
+      now: NOW,
+      lastActivityAt: NOW - 5_000,
+    });
+    expect(soft).toMatchObject({
+      exceeded: false,
+      softWarning: true,
+      inGraceWindow: false,
+      elapsedMinutes: 110,
+      limitMinutes: 120,
+      stepElapsedMinutes: 2,
+      stepLimitMinutes: 60,
+      remainingMinutes: 10,
+    });
+
+    const safeTask = taskWithSessions({
+      id: "task-safe",
+      columnId: "dev",
+      sessions: [["todo-1", "todo", 109], ["dev-1", "dev", 2]],
+    });
+    expect(evaluateCardWallClockBudget({
+      task: safeTask,
+      stage: "dev",
+      config: legacyConfig,
+      now: NOW,
+    }).softWarning).toBe(false);
+
+    const reviewStepSoft = evaluateCardWallClockBudget({
+      task: taskWithSessions({
+        id: "task-review-step-soft",
+        columnId: "review",
+        sessions: [["review-1", "review", 37]],
+      }),
+      stage: "review",
+      config: legacyConfig,
+      now: NOW,
+      lastActivityAt: NOW - 1_000,
+    });
+    expect(reviewStepSoft).toMatchObject({
+      exceeded: false,
+      softWarning: true,
+      stepElapsedMinutes: 37,
+      stepLimitMinutes: 45,
+      stepRemainingMinutes: 8,
+    });
+
+    const customSoft = evaluateCardWallClockBudget({
+      task: taskWithSessions({
+        id: "task-custom-soft",
+        columnId: "dev",
+        sessions: [["todo-1", "todo", 114], ["dev-1", "dev", 2]],
+      }),
+      stage: "dev",
+      config: { ...legacyConfig, softWarningMinutes: 5 },
+      now: NOW,
+    });
+    expect(customSoft.softWarning).toBe(false);
+    expect(customSoft.remainingMinutes).toBe(6);
+  });
+
+  it("raises the whole-card limit to 240 minutes for size:large and card:integration labels", () => {
+    for (const label of ["size:large", "card:integration"]) {
+      const large = evaluateCardWallClockBudget({
+        task: taskWithSessions({
+          id: `task-${label}`,
+          columnId: "dev",
+          labels: [label],
+          sessions: [["todo-1", "todo", 150], ["dev-1", "dev", 5]],
+        }),
+        stage: "dev",
+        config: getDefaultKanbanCardRunGuard(),
+        now: NOW,
+        lastActivityAt: NOW - 5_000,
+      });
+      expect(large).toMatchObject({
+        exceeded: false,
+        limitMinutes: 240,
+        elapsedMinutes: 150,
+        stepLimitMinutes: 60,
+      });
+    }
+
+    const regular = evaluateCardWallClockBudget({
+      task: taskWithSessions({
+        id: "task-regular-150",
+        columnId: "dev",
+        sessions: [["todo-1", "todo", 150], ["dev-1", "dev", 5]],
+      }),
+      stage: "dev",
+      config: getDefaultKanbanCardRunGuard(),
+      now: NOW,
+      lastActivityAt: NOW - 5_000,
+    });
+    expect(regular.exceeded).toBe(true);
+    expect(regular.limitMinutes).toBe(120);
+
+    const customLarge = evaluateCardWallClockBudget({
+      task: taskWithSessions({
+        id: "task-large-custom",
+        columnId: "dev",
+        labels: ["size:large"],
+        sessions: [["todo-1", "todo", 250], ["dev-1", "dev", 5]],
+      }),
+      stage: "dev",
+      config: { ...getDefaultKanbanCardRunGuard(), largeCardWallClockLimitMinutes: 300 },
+      now: NOW,
+    });
+    expect(customLarge.exceeded).toBe(false);
+    expect(customLarge.limitMinutes).toBe(300);
+  });
+
+  it("enforces the Dev 60m and Review 45m step limits and supports a step override", () => {
+    const devOver = evaluateCardWallClockBudget({
+      task: taskWithSessions({
+        id: "task-dev-step-over",
+        columnId: "dev",
+        sessions: [["dev-1", "dev", 61]],
+      }),
+      stage: "dev",
+      config: legacyConfig,
+      now: NOW,
+      lastActivityAt: NOW - 1_000,
+    });
+    expect(devOver).toMatchObject({
+      exceeded: true,
+      stepExceeded: true,
+      stepElapsedMinutes: 61,
+      stepLimitMinutes: 60,
+    });
+    expect(devOver.conclusion).toContain("单步上限 60 分钟");
+
+    const reviewSilent = evaluateCardWallClockBudget({
+      task: taskWithSessions({
+        id: "task-review-step-over",
+        columnId: "review",
+        sessions: [["review-1", "review", 46]],
+      }),
+      stage: "review",
+      config: legacyConfig,
+      now: NOW,
+      lastActivityAt: NOW - 5 * MINUTE_MS,
+    });
+    expect(reviewSilent).toMatchObject({
+      exceeded: true,
+      stepExceeded: true,
+      stepElapsedMinutes: 46,
+      stepLimitMinutes: 45,
+    });
+
+    const overridden = evaluateCardWallClockBudget({
+      task: taskWithSessions({
+        id: "task-step-override",
+        columnId: "dev",
+        sessions: [["dev-1", "dev", 31]],
+      }),
+      stage: "dev",
+      config: { ...legacyConfig, stepWallClockLimitMinutes: 30 },
+      now: NOW,
+    });
+    expect(overridden).toMatchObject({
+      exceeded: true,
+      stepLimitMinutes: 30,
+      stepExceeded: true,
+    });
+  });
+
+  it("grants Review a 10-minute grace window only while output is active within 120 seconds", () => {
+    const reviewGraceTask = taskWithSessions({
+      id: "task-review-grace",
+      columnId: "review",
+      sessions: [["dev-1", "dev", 125], ["review-1", "review", 10]],
+    });
+    const grace = evaluateCardWallClockBudget({
+      task: reviewGraceTask,
+      stage: "review",
+      config: legacyConfig,
+      now: NOW,
+      lastActivityAt: NOW - 120_000,
+    });
+    expect(grace).toMatchObject({
+      exceeded: false,
+      inGraceWindow: true,
+      softWarning: false,
+      elapsedMinutes: 125,
+      limitMinutes: 120,
+    });
+
+    const silent = evaluateCardWallClockBudget({
+      task: reviewGraceTask,
+      stage: "review",
+      config: legacyConfig,
+      now: NOW,
+      lastActivityAt: NOW - 120_001,
+    });
+    expect(silent.exceeded).toBe(true);
+    expect(silent.inGraceWindow).toBe(false);
+
+    const missingActivity = evaluateCardWallClockBudget({
+      task: reviewGraceTask,
+      stage: "review",
+      config: legacyConfig,
+      now: NOW,
+    });
+    expect(missingActivity.exceeded).toBe(true);
+    const invalidActivity = evaluateCardWallClockBudget({
+      task: reviewGraceTask,
+      stage: "review",
+      config: legacyConfig,
+      now: NOW,
+      lastActivityAt: "not-a-date",
+    });
+    expect(invalidActivity.exceeded).toBe(true);
+
+    const atGraceBoundary = evaluateCardWallClockBudget({
+      task: taskWithSessions({
+        id: "task-review-grace-boundary",
+        columnId: "review",
+        sessions: [["dev-1", "dev", 130], ["review-1", "review", 5]],
+      }),
+      stage: "review",
+      config: legacyConfig,
+      now: NOW,
+      lastActivityAt: NOW - 1_000,
+    });
+    expect(atGraceBoundary.exceeded).toBe(false);
+    expect(atGraceBoundary.inGraceWindow).toBe(true);
+
+    const beyondGrace = evaluateCardWallClockBudget({
+      task: taskWithSessions({
+        id: "task-review-beyond-grace",
+        columnId: "review",
+        sessions: [["dev-1", "dev", 130], ["review-1", "review", 5]],
+      }),
+      stage: "review",
+      config: legacyConfig,
+      now: NOW + 1_001,
+      lastActivityAt: NOW - 1_000,
+    });
+    expect(beyondGrace.exceeded).toBe(true);
+    expect(beyondGrace.conclusion).toContain("单卡墙钟限时熔断");
+
+    const stepGrace = evaluateCardWallClockBudget({
+      task: taskWithSessions({
+        id: "task-review-step-grace",
+        columnId: "review",
+        sessions: [["review-1", "review", 47]],
+      }),
+      stage: "review",
+      config: legacyConfig,
+      now: NOW,
+      lastActivityAt: NOW - 5_000,
+    });
+    expect(stepGrace).toMatchObject({
+      exceeded: false,
+      inGraceWindow: true,
+      stepExceeded: true,
+      stepLimitMinutes: 45,
+    });
+
+    const customGrace = evaluateCardWallClockBudget({
+      task: reviewGraceTask,
+      stage: "review",
+      config: { ...legacyConfig, reviewGraceMinutes: 2 },
+      now: NOW,
+      lastActivityAt: NOW - 1_000,
+    });
+    expect(customGrace.exceeded).toBe(true);
+
+    const devNoGrace = evaluateCardWallClockBudget({
+      task: taskWithSessions({
+        id: "task-dev-no-grace",
+        columnId: "dev",
+        sessions: [["todo-1", "todo", 125], ["dev-1", "dev", 5]],
+      }),
+      stage: "dev",
+      config: legacyConfig,
+      now: NOW,
+      lastActivityAt: NOW - 1_000,
+    });
+    expect(devNoGrace.exceeded).toBe(true);
+    expect(devNoGrace.inGraceWindow).toBe(false);
+  });
+
+  it("passes lastActivityAt at the Review transition and logs soft warning / grace notices once", async () => {
+    const eventBus = new EventBus();
+    const boardStore = new InMemoryKanbanBoardStore();
+    const taskStore = new InMemoryTaskStore();
+    const createSession = vi.fn().mockResolvedValue("session-review-grace-new");
+    const board = makeBoard("board-wall-clock-grace");
+    await boardStore.save(board);
+    const now = Date.now();
+    const task = createTask({
+      id: "task-transition-grace",
+      title: "Active Review at the budget limit",
+      objective: "Use the Review grace window instead of blocking",
+      workspaceId: "default",
+      boardId: board.id,
+      columnId: "review",
+      status: TaskStatus.REVIEW_REQUIRED,
+    });
+    task.laneSessions = [
+      { sessionId: "session-dev-old", columnId: "dev", status: "completed", startedAt: new Date(now - 125 * MINUTE_MS).toISOString() },
+      {
+        sessionId: "session-review-active",
+        columnId: "review",
+        status: "running",
+        startedAt: new Date(now - 10 * MINUTE_MS).toISOString(),
+        lastActivityAt: new Date(now - 5_000).toISOString(),
+      },
+    ];
+    await taskStore.save(task);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const orchestrator = new KanbanWorkflowOrchestrator(eventBus, boardStore, taskStore, createSession);
+    orchestrator.start();
+    const transition = {
+      cardId: task.id,
+      cardTitle: task.title,
+      boardId: board.id,
+      workspaceId: "default",
+      fromColumnId: "dev",
+      toColumnId: "review",
+    };
+    await orchestrator.processColumnTransition(transition);
+    await orchestrator.processColumnTransition(transition);
+
+    expect(createSession).toHaveBeenCalledTimes(1);
+    const saved = await taskStore.get(task.id);
+    expect(saved?.columnId).toBe("review");
+    expect(saved?.status).toBe(TaskStatus.REVIEW_REQUIRED);
+    const graceLogs = warnSpy.mock.calls.filter(([line]) => String(line).includes("Review grace window"));
+    expect(graceLogs).toHaveLength(1);
+    warnSpy.mockRestore();
+    orchestrator.stop();
+  });
+
+  it("logs a soft warning once per task/session state", async () => {
+    const eventBus = new EventBus();
+    const boardStore = new InMemoryKanbanBoardStore();
+    const taskStore = new InMemoryTaskStore();
+    const createSession = vi.fn().mockResolvedValue("session-dev-soft-new");
+    const board = makeBoard("board-wall-clock-soft");
+    await boardStore.save(board);
+    const now = Date.now();
+    const task = createTask({
+      id: "task-transition-soft",
+      title: "Card near the budget",
+      objective: "Warn early without blocking",
+      workspaceId: "default",
+      boardId: board.id,
+      columnId: "dev",
+      status: TaskStatus.IN_PROGRESS,
+    });
+    task.laneSessions = [
+      { sessionId: "session-todo-soft", columnId: "todo", status: "completed", startedAt: new Date(now - 112 * MINUTE_MS).toISOString() },
+      { sessionId: "session-dev-soft-1", columnId: "dev", status: "completed", startedAt: new Date(now - 2 * MINUTE_MS).toISOString() },
+    ];
+    await taskStore.save(task);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const orchestrator = new KanbanWorkflowOrchestrator(eventBus, boardStore, taskStore, createSession);
+    orchestrator.start();
+    const transition = {
+      cardId: task.id,
+      cardTitle: task.title,
+      boardId: board.id,
+      workspaceId: "default",
+      fromColumnId: "todo",
+      toColumnId: "dev",
+    };
+    await orchestrator.processColumnTransition(transition);
+    await orchestrator.processColumnTransition(transition);
+
+    expect(createSession).toHaveBeenCalledTimes(1);
+    const softLogs = warnSpy.mock.calls.filter(([line]) => String(line).includes("wall-clock soft warning"));
+    expect(softLogs).toHaveLength(1);
+    warnSpy.mockRestore();
     orchestrator.stop();
   });
 });

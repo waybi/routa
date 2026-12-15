@@ -166,29 +166,60 @@ const DEFAULT_KANBAN_CARD_RUN_GUARD: KanbanCardRunGuardConfig = {
   enabled: true,
   wallClockLimitMinutes: 120,
   maxDevReworkRounds: 2,
+  largeCardWallClockLimitMinutes: 240,
+  softWarningMinutes: 10,
+  reviewGraceMinutes: 10,
 };
 
 function cardRunGuardMetadataKey(boardId: string): string {
   return `kanbanCardRunGuard:${boardId}`;
 }
 
+function parseGuardNumber(value: unknown): number {
+  return typeof value === "number" ? value : Number.parseInt(String(value ?? ""), 10);
+}
+
+function clampGuardNumber(parsed: number, fallback: number, min: number, max: number): number {
+  return Number.isFinite(parsed) ? Math.min(max, Math.max(min, Math.floor(parsed))) : fallback;
+}
+
 export function normalizeKanbanCardRunGuard(
   config: Partial<KanbanCardRunGuardConfig> | undefined,
 ): KanbanCardRunGuardConfig {
-  const parsedWallClock = typeof config?.wallClockLimitMinutes === "number"
-    ? config.wallClockLimitMinutes
-    : Number.parseInt(String(config?.wallClockLimitMinutes ?? ""), 10);
-  const parsedReworkRounds = typeof config?.maxDevReworkRounds === "number"
-    ? config.maxDevReworkRounds
-    : Number.parseInt(String(config?.maxDevReworkRounds ?? ""), 10);
+  const parsedStep = parseGuardNumber(config?.stepWallClockLimitMinutes);
   return {
     enabled: typeof config?.enabled === "boolean" ? config.enabled : DEFAULT_KANBAN_CARD_RUN_GUARD.enabled,
-    wallClockLimitMinutes: Number.isFinite(parsedWallClock)
-      ? Math.min(1440, Math.max(1, Math.floor(parsedWallClock)))
-      : DEFAULT_KANBAN_CARD_RUN_GUARD.wallClockLimitMinutes,
-    maxDevReworkRounds: Number.isFinite(parsedReworkRounds)
-      ? Math.min(20, Math.max(1, Math.floor(parsedReworkRounds)))
-      : DEFAULT_KANBAN_CARD_RUN_GUARD.maxDevReworkRounds,
+    wallClockLimitMinutes: clampGuardNumber(
+      parseGuardNumber(config?.wallClockLimitMinutes),
+      DEFAULT_KANBAN_CARD_RUN_GUARD.wallClockLimitMinutes,
+      1,
+      1440,
+    ),
+    ...(Number.isFinite(parsedStep) ? { stepWallClockLimitMinutes: Math.min(1440, Math.max(1, Math.floor(parsedStep))) } : {}),
+    largeCardWallClockLimitMinutes: clampGuardNumber(
+      parseGuardNumber(config?.largeCardWallClockLimitMinutes),
+      DEFAULT_KANBAN_CARD_RUN_GUARD.largeCardWallClockLimitMinutes ?? 240,
+      1,
+      1440,
+    ),
+    softWarningMinutes: clampGuardNumber(
+      parseGuardNumber(config?.softWarningMinutes),
+      DEFAULT_KANBAN_CARD_RUN_GUARD.softWarningMinutes ?? 10,
+      0,
+      240,
+    ),
+    reviewGraceMinutes: clampGuardNumber(
+      parseGuardNumber(config?.reviewGraceMinutes),
+      DEFAULT_KANBAN_CARD_RUN_GUARD.reviewGraceMinutes ?? 10,
+      0,
+      120,
+    ),
+    maxDevReworkRounds: clampGuardNumber(
+      parseGuardNumber(config?.maxDevReworkRounds),
+      DEFAULT_KANBAN_CARD_RUN_GUARD.maxDevReworkRounds,
+      1,
+      20,
+    ),
   };
 }
 

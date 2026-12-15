@@ -23,6 +23,8 @@ import { buildKanbanTaskAdaptiveHarnessOptions } from "./task-adaptive";
 import { buildStructuredAcceptanceCriteriaLines } from "./acceptance-criteria-prompt";
 import { buildSavedHistoryMemoryPromptSection } from "./context-preload";
 import { buildLaneExperiencePromptSection } from "./task-lane-experience";
+import { buildReworkDeltaPromptSection, resolveReworkDeltaForTaskPrompt, type ReworkDelta } from "./rework-delta";
+import { resolveDefaultCardPidDir } from "../acp/session-process-cleanup";
 import {
   buildRelevantStrategyMemoryPromptSection,
   searchReasoningMemories,
@@ -263,6 +265,8 @@ export function buildTaskPrompt(
     currentStepIndex?: number;
     summaryContext?: TaskPromptSummaryContext;
     flowReport?: FlowDiagnosisReport;
+    /** Rework Delta resolved for a re-review round; omitted on the first Review round. */
+    reworkDelta?: ReworkDelta;
   },
 ): string {
   const labels = task.labels.length > 0 ? `Labels: ${task.labels.join(", ")}` : "Labels: none";
@@ -435,6 +439,7 @@ export function buildTaskPrompt(
       ]
     : [];
 
+  const reworkDeltaPrompt = buildReworkDeltaPromptSection(options?.reworkDelta);
   const laneHandoffSection = !isBacklogPlanning && (previousLaneSession || pendingLaneHandoffs.length > 0)
     ? [
         "## Lane Handoff Context",
@@ -587,6 +592,7 @@ export function buildTaskPrompt(
     ...strategyMemorySection,
     ...laneExperienceSection,
     ...laneRunHistorySection,
+    ...(reworkDeltaPrompt ? [reworkDeltaPrompt] : []),
     ...laneHandoffSection,
     ...devVerificationSection,
     ...(options?.flowReport ? [formatFlowGuidanceForPrompt(options.flowReport)] : []),
@@ -748,6 +754,8 @@ async function triggerAcpTaskAgent(params: {
         workspaceId: params.workspaceId,
         specialistId: params.task.assignedSpecialistId,
         specialistLocale: params.specialistLocale,
+        cardId: params.task.id,
+        pidDir: resolveDefaultCardPidDir(params.task.id),
         ...modelSelection,
         name: `${params.task.title} · ${sessionLabel}`,
         taskAdaptiveHarness: buildKanbanTaskAdaptiveHarnessOptions(params.task.title, {
@@ -766,6 +774,12 @@ async function triggerAcpTaskAgent(params: {
   }
 
   void (async () => {
+    const reworkDelta = await resolveReworkDeltaForTaskPrompt({
+      task: params.task,
+      boardColumns: params.boardColumns,
+      currentSessionId: sessionId,
+      cwd: params.cwd,
+    });
     await dispatchSessionPrompt({
       sessionId,
       workspaceId: params.workspaceId,
@@ -778,6 +792,7 @@ async function triggerAcpTaskAgent(params: {
           currentStepIndex: params.currentStepIndex,
           summaryContext: params.summaryContext,
           flowReport: params.flowReport,
+          reworkDelta,
         }),
       }],
     });
@@ -853,6 +868,11 @@ async function triggerA2ATaskAgent(params: {
     metadata.authConfigId = params.step.authConfigId;
   }
 
+  const reworkDelta = await resolveReworkDeltaForTaskPrompt({
+    task: params.task,
+    boardColumns: params.boardColumns,
+    currentSessionId: localSessionId,
+  });
   const taskHandle = await client.sendMessage(
     agentCardUrl,
     buildTaskPrompt(params.task, params.boardColumns, {
@@ -860,6 +880,7 @@ async function triggerA2ATaskAgent(params: {
       currentStepIndex: params.currentStepIndex,
       summaryContext: params.summaryContext,
       flowReport: params.flowReport,
+      reworkDelta,
     }),
     metadata,
   );

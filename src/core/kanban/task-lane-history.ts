@@ -67,6 +67,9 @@ export function upsertTaskLaneSession(
     completionRequirement: session.completionRequirement,
     objective: session.objective,
     lastActivityAt: session.lastActivityAt,
+    reviewedHeadSha: session.reviewedHeadSha,
+    reviewVerdict: session.reviewVerdict,
+    reviewSummary: session.reviewSummary,
     recoveredFromSessionId: session.recoveredFromSessionId,
     recoveryReason: session.recoveryReason,
     retryAfterAt: session.retryAfterAt,
@@ -86,6 +89,7 @@ export function markTaskLaneSessionStatus(
   status: TaskLaneSessionStatus,
   /** When the session really ended (e.g. read from its history); defaults to now. */
   completedAt?: string,
+  review?: { verdict?: string; summary?: string },
 ): TaskLaneSession | undefined {
   if (!sessionId) {
     return undefined;
@@ -101,6 +105,45 @@ export function markTaskLaneSessionStatus(
   if (status !== "running") {
     entry.completedAt = completedAt ?? new Date().toISOString();
   }
+  if (review?.verdict !== undefined) {
+    entry.reviewVerdict = review.verdict;
+  }
+  if (review?.summary !== undefined) {
+    entry.reviewSummary = review.summary;
+  }
+  refreshTaskLaneExperienceMemory(task);
+  return entry;
+}
+
+/** Records the HEAD commit a Review session started from (rework baseline). */
+export function recordTaskLaneReviewBaseline(
+  task: TaskLaneHistoryState,
+  sessionId: string,
+  reviewedHeadSha: string,
+): TaskLaneSession | undefined {
+  const sha = reviewedHeadSha.trim();
+  if (!sha) return undefined;
+  ensureTaskLaneHistory(task);
+  const entry = task.laneSessions.find((item) => item.sessionId === sessionId);
+  if (!entry) return undefined;
+  entry.reviewedHeadSha = sha;
+  refreshTaskLaneExperienceMemory(task);
+  return entry;
+}
+
+/** Records a Review session's verdict and summary when the session ends. */
+export function recordTaskLaneReviewConclusion(
+  task: TaskLaneHistoryState,
+  sessionId: string | undefined,
+  verdict: string | undefined,
+  summary: string | undefined,
+): TaskLaneSession | undefined {
+  if (!sessionId) return undefined;
+  ensureTaskLaneHistory(task);
+  const entry = task.laneSessions.find((item) => item.sessionId === sessionId);
+  if (!entry) return undefined;
+  if (verdict !== undefined) entry.reviewVerdict = verdict;
+  if (summary !== undefined) entry.reviewSummary = summary;
   refreshTaskLaneExperienceMemory(task);
   return entry;
 }

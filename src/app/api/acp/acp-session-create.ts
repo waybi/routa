@@ -29,6 +29,7 @@ import {
   refreshExecutionBinding,
 } from "@/core/acp/execution-backend";
 import { buildProviderModelArgs } from "@/core/acp/provider-model-args";
+import { buildSessionProcessEnv } from "@/core/acp/session-process-cleanup";
 import { applySessionConfig } from "@/core/acp/session-config-apply";
 import { getCachedProviderConfigOptions, getProviderConfigOptions } from "@/core/acp/provider-config-probe";
 import { parseModelValue, resolveModelValue } from "@/core/acp/config-options";
@@ -329,6 +330,8 @@ export async function handleSessionNew({
   const customArgs = Array.isArray(p.customArgs) ? (p.customArgs as string[]) : undefined;
   const authJson = (p.authJson as string | undefined);
   const autoApprovePermissions = p.autoApprovePermissions === true;
+  const cardId = typeof p.cardId === "string" && p.cardId.trim() ? p.cardId.trim() : undefined;
+  const requestedPidDir = typeof p.pidDir === "string" && p.pidDir.trim() ? p.pidDir.trim() : undefined;
   const taskAdaptiveHarnessOptions = parseTaskAdaptiveHarnessOptions(p.taskAdaptiveHarness);
   const requestedAcpMcpServers = parseRequestedAcpMcpServers(p.mcpServers);
 
@@ -398,6 +401,7 @@ export async function handleSessionNew({
   }
 
   const sessionId = uuidv4();
+  const sessionProcessEnv = buildSessionProcessEnv({ sessionId, cardId, pidDir: requestedPidDir });
   const crafterProvider = (p.crafterProvider as string | undefined) ?? provider;
   const gateProvider = (p.gateProvider as string | undefined) ?? provider;
 
@@ -735,7 +739,7 @@ export async function handleSessionNew({
           mcpConfigs,
           modeId,
           role,
-          undefined,
+          sessionProcessEnv,
           resolvedAllowedNativeTools,
           provider,
           claudeModel,
@@ -754,6 +758,7 @@ export async function handleSessionNew({
             role,
             autoApprovePermissions,
           },
+          sessionProcessEnv,
         );
       } else {
         // Resolve tier-based model for providers that support it (e.g. dsh).
@@ -796,7 +801,7 @@ export async function handleSessionNew({
           provider,
           modeId,
           extraArgs,
-          modelEnv,
+          { ...(modelEnv ?? {}), ...sessionProcessEnv },
           workspaceId,
           resolvedToolMode,
           resolvedMcpProfile,

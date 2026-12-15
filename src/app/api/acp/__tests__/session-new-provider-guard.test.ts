@@ -383,7 +383,10 @@ describe("session/new pre-existing behaviour (F2: same result before and after)"
     const dsh = await sessionNew({ provider: "dsh", model: "claude-opus-4-6", reasoningEffort: "high" });
     expect(dsh.result).toMatchObject({ provider: "dsh", model: "claude-opus-4-6" });
     expect(h.manager.createSession.mock.calls[0][3]).toBe("dsh");
-    expect(h.manager.createSession.mock.calls[0][6]).toEqual({ DSH_ACP_MODEL: "claude-opus-4-6" });
+    expect(h.manager.createSession.mock.calls[0][6]).toMatchObject({
+      DSH_ACP_MODEL: "claude-opus-4-6",
+      ROUTA_SESSION_ID: dsh.result?.sessionId,
+    });
 
     const opencode = await sessionNew({ provider: "opencode", model: "m1" });
     expect(opencode.result).toMatchObject({ provider: "opencode", model: "m1" });
@@ -393,6 +396,9 @@ describe("session/new pre-existing behaviour (F2: same result before and after)"
     const claude = await sessionNew({ provider: "claude", model: "sonnet" });
     expect(claude.result).toMatchObject({ provider: "claude" });
     expect(h.manager.createClaudeSession).toHaveBeenCalledTimes(1);
+    expect(h.manager.createClaudeSession.mock.calls[0][6]).toMatchObject({
+      ROUTA_SESSION_ID: claude.result?.sessionId,
+    });
     expect(h.manager.createClaudeSession.mock.calls[0][8]).toBe("claude");
   });
 

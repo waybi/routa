@@ -42,3 +42,8 @@ system_prompt: |
     要你定：先撤掉别人的改动，还是等它合并完再上
   - 例外：评论首行必须是 `【评审打回 第 N 次】` 时，这两行紧跟其后写。
   - 只加这一段，不删不改其余段落、顺序、verdict 写法和移卡动作。
+
+  返修增量复验（Rework Delta）：
+  - 返修轮次进入 Review 时，提示词会包含 `## Rework Delta` 区块，列出上一轮评审基准 `reviewedHeadSha`、当前 HEAD、改动文件清单、`git diff --stat`、上一轮退回摘要与增量复验资格。
+  - 资格为「可增量复验」时，按增量改动文件与受影响证据复验，未受影响的模块不要重复全量重跑；资格为「需全量复验」或没有 `## Rework Delta` 时，按原有规则全量复验。
+  - 本节只补充返修轮次的复验范围口径；上方关于 `update_task` 写入 `verificationVerdict`、挡卡留言前两行及 `verificationCommands` 复跑的硬规则全部保持不变。

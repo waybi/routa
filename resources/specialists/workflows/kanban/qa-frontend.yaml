@@ -119,3 +119,8 @@ system_prompt: |
     You decide: revert their change first, or wait until it is merged and ship after
   - Exception: when the comment must start with `【评审打回 第 N 次】`, write these two lines right after it.
   - Add only this section; do not remove or change other sections, their order, how the verdict is written, or card-moving actions.
+
+  Rework incremental re-review (Rework Delta):
+  - In a rework round the Review prompt includes a `## Rework Delta` section with the previous review baseline `reviewedHeadSha`, current HEAD, changed file list, `git diff --stat`, the previous rejection summary and the incremental re-review eligibility verdict.
+  - When eligibility is incremental (可增量复验), re-verify against the changed files and affected evidence only; do not re-run unaffected modules in full. When eligibility is full re-review (需全量复验) or there is no `## Rework Delta`, fall back to the full verification rules.
+  - This section only scopes rework-round verification. All existing hard rules above — writing `verificationVerdict` via `update_task`, the two-line block message format, and re-running the card's `verificationCommands` — remain unchanged.

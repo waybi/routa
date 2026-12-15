@@ -218,4 +218,22 @@ describe("workflow orchestrator kills failed session processes", () => {
     warn.mockRestore();
     ctx.orchestrator.stop();
   });
+
+  it("sweeps residual card processes after killSession", async () => {
+    const ctx = await setup("sweep-hook");
+    const sweep = vi.fn(async () => undefined);
+    ctx.orchestrator.setSweepCardProcesses(sweep);
+    emit(ctx.eventBus, AgentEventType.AGENT_FAILED, ctx.firstSessionId, { success: false, error: "boom" });
+
+    await vi.waitFor(() => {
+      expect(ctx.orchestrator.getAutomationForCard(ctx.task.id)?.status).toBe("failed");
+    });
+    expect(ctx.killSession).toHaveBeenCalledWith(ctx.firstSessionId);
+    expect(sweep).toHaveBeenCalledTimes(1);
+    expect(sweep).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: ctx.firstSessionId,
+      cardId: ctx.task.id,
+    }));
+    ctx.orchestrator.stop();
+  });
 });

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1161,7 +1162,12 @@ describe("triggerAssignedTaskAgent ACP prompt lifecycle", () => {
         assignedReasoningEffort: "high",
         step: { id: "dev-1", model: "claude-opus-5-5", reasoningEffort: "low" },
       });
-      expect(params).toMatchObject({ model: "gpt-6.1-sol", reasoningEffort: "high" });
+      expect(params).toMatchObject({
+        model: "gpt-6.1-sol",
+        reasoningEffort: "high",
+        cardId: "task-model",
+        pidDir: "/tmp/routa-pids/task-model",
+      });
       expect(result).toMatchObject({ model: "gpt-6.1-sol", reasoningEffort: "high" });
     });
 
@@ -1405,5 +1411,156 @@ describe("triggerAssignedTaskAgent ACP prompt lifecycle", () => {
     expect(dispatchSessionPromptMock).toHaveBeenCalledWith(expect.objectContaining({
       sessionId: "sess-downgraded",
     }));
+  });
+});
+
+describe("Review Rework Delta prompt injection", () => {
+  const reviewColumns: KanbanColumn[] = [
+    { id: "dev", name: "Dev", position: 0, stage: "dev" },
+    { id: "review", name: "Review", position: 1, stage: "review" },
+  ];
+
+  it("renders the Rework Delta section only when a delta is supplied", () => {
+    const task = createTask({
+      id: "task-rework-prompt",
+      title: "Rework review",
+      objective: "Inject rework delta",
+      workspaceId: "default",
+      boardId: "board-1",
+      columnId: "review",
+    });
+    expect(buildTaskPrompt(task, reviewColumns)).not.toContain("## Rework Delta");
+    const prompt = buildTaskPrompt(task, reviewColumns, {
+      currentSessionId: "review-2",
+      reworkDelta: {
+        baseSha: "base-sha-prompt",
+        headSha: "head-sha-prompt",
+        changedFiles: ["src/core/example.ts"],
+        diffStat: " src/core/example.ts | 2 +-",
+        previousRejectionSummary: "上一轮退回摘要：缺少断言",
+        eligibleForIncrementalReview: true,
+        ineligibleReasons: [],
+        truncated: false,
+      },
+    });
+    expect(prompt).toContain("## Rework Delta");
+    expect(prompt).toContain("base-sha-prompt");
+    expect(prompt).toContain("head-sha-prompt");
+    expect(prompt).toContain("src/core/example.ts");
+    expect(prompt).toContain("上一轮退回摘要：缺少断言");
+    expect(prompt).toContain("可增量复验");
+  });
+
+  it("keeps the first Review round free of Rework Delta noise", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
+      jsonrpc: "2.0",
+      id: "new",
+      result: { sessionId: "sess-first-review" },
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    dispatchSessionPromptMock.mockReset();
+    dispatchSessionPromptMock.mockResolvedValue(undefined);
+    const task = createTask({
+      id: "task-first-review",
+      title: "First review",
+      objective: "No rework baseline",
+      workspaceId: "default",
+      columnId: "review",
+      assignedProvider: "codex",
+      assignedRole: "GATE",
+    });
+    task.laneSessions = [{
+      sessionId: "review-previous-without-baseline",
+      columnId: "review",
+      status: "completed",
+      startedAt: "2026-12-15T01:00:00.000Z",
+    }];
+    await triggerAssignedTaskAgent({
+      origin: "http://127.0.0.1:3000",
+      workspaceId: "default",
+      cwd: "/tmp/project",
+      task,
+      boardColumns: reviewColumns,
+    });
+    await vi.waitFor(() => expect(dispatchSessionPromptMock).toHaveBeenCalled());
+    const promptText = String(dispatchSessionPromptMock.mock.calls[0]?.[0]?.prompt?.[0]?.text ?? "");
+    expect(promptText).not.toContain("## Rework Delta");
+    const requestParams = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)).params;
+    expect(requestParams).toMatchObject({
+      cardId: "task-first-review",
+      pidDir: "/tmp/routa-pids/task-first-review",
+    });
+  });
+
+  it("computes and injects Rework Delta for a rework Review session from the worktree diff", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "routa-review-delta-"));
+    try {
+      const git = (...args: string[]) => execFileSync(
+        "git",
+        ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args],
+        { cwd: dir, encoding: "utf8" },
+      ).trim();
+      git("init", "-b", "main");
+      fs.writeFileSync(path.join(dir, "example.ts"), "export const value = 1;\n");
+      git("add", ".");
+      git("commit", "-m", "base");
+      const baseSha = git("rev-parse", "HEAD");
+      fs.writeFileSync(path.join(dir, "example.ts"), "export const value = 2;\n");
+      git("add", ".");
+      git("commit", "-m", "fix");
+      const headSha = git("rev-parse", "HEAD");
+
+      const fetchMock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
+        jsonrpc: "2.0",
+        id: "new",
+        result: { sessionId: "sess-rework-review" },
+      }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      vi.stubGlobal("fetch", fetchMock);
+      dispatchSessionPromptMock.mockReset();
+      dispatchSessionPromptMock.mockResolvedValue(undefined);
+      const task = createTask({
+        id: "task-rework-review",
+        title: "Rework review",
+        objective: "Review only the delta",
+        workspaceId: "default",
+        columnId: "review",
+        assignedProvider: "codex",
+        assignedRole: "GATE",
+      });
+      task.laneSessions = [
+        {
+          sessionId: "review-prev",
+          columnId: "review",
+          status: "completed",
+          startedAt: "2026-12-15T01:00:00.000Z",
+          reviewedHeadSha: baseSha,
+          reviewVerdict: "NOT_APPROVED",
+          reviewSummary: "上一轮退回摘要：常量值不正确",
+        },
+        {
+          sessionId: "dev-fix",
+          columnId: "dev",
+          status: "completed",
+          startedAt: "2026-12-15T01:20:00.000Z",
+        },
+      ];
+      await triggerAssignedTaskAgent({
+        origin: "http://127.0.0.1:3000",
+        workspaceId: "default",
+        cwd: dir,
+        task,
+        boardColumns: reviewColumns,
+      });
+      await vi.waitFor(() => expect(dispatchSessionPromptMock).toHaveBeenCalled());
+      const promptText = String(dispatchSessionPromptMock.mock.calls[0]?.[0]?.prompt?.[0]?.text ?? "");
+      expect(promptText).toContain("## Rework Delta");
+      expect(promptText).toContain(baseSha);
+      expect(promptText).toContain(headSha);
+      expect(promptText).toContain("example.ts");
+      expect(promptText).toContain("上一轮退回摘要：常量值不正确");
+      expect(promptText).toContain("可增量复验");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

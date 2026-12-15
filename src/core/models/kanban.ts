@@ -89,6 +89,14 @@ export interface KanbanCardRunGuardConfig {
   wallClockLimitMinutes: number;
   /** Maximum distinct Dev-lane rounds before automatically moving to Blocked (default: 2). */
   maxDevReworkRounds: number;
+  /** Optional per-step wall-clock limit override (defaults: Dev 60 min, Review 45 min). */
+  stepWallClockLimitMinutes?: number;
+  /** Whole-card wall-clock limit for `size:large` or `card:integration` cards (default: 240). */
+  largeCardWallClockLimitMinutes?: number;
+  /** Emit a soft warning when remaining wall-clock budget is at or below this many minutes (default: 10). */
+  softWarningMinutes?: number;
+  /** Extra Review-stage grace minutes while the agent is still actively producing output (default: 10). */
+  reviewGraceMinutes?: number;
 }
 
 export interface KanbanHistoryMemoryPolicy {

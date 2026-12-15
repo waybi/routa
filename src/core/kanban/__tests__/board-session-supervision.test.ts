@@ -72,35 +72,85 @@ describe("board-session-supervision", () => {
     expect(getKanbanLaneSessionWatchdog(metadata, "board-2").enabled).toBe(true);
   });
 
-  it("defaults the card run guard to 120 minutes / 2 Dev rounds and reads board overrides", () => {
-    expect(getKanbanCardRunGuard(undefined, "board-1")).toEqual({
+  it("defaults the card run guard and keeps old metadata backward compatible", () => {
+    const defaults = {
       enabled: true,
       wallClockLimitMinutes: 120,
       maxDevReworkRounds: 2,
-    });
+      largeCardWallClockLimitMinutes: 240,
+      softWarningMinutes: 10,
+      reviewGraceMinutes: 10,
+    };
+    expect(getKanbanCardRunGuard(undefined, "board-1")).toEqual(defaults);
     expect(getKanbanCardRunGuard({
       "kanbanCardRunGuard:board-1": "not-json",
+    }, "board-1")).toEqual(defaults);
+    // Legacy board metadata without the new optional fields still reads with defaults.
+    expect(getKanbanCardRunGuard({
+      "kanbanCardRunGuard:board-1": JSON.stringify({
+        enabled: true,
+        wallClockLimitMinutes: 90,
+        maxDevReworkRounds: 3,
+      }),
     }, "board-1")).toEqual({
-      enabled: true,
-      wallClockLimitMinutes: 120,
-      maxDevReworkRounds: 2,
+      ...defaults,
+      wallClockLimitMinutes: 90,
+      maxDevReworkRounds: 3,
     });
+  });
 
+  it("normalizes board overrides for step/large-card/soft-warning/review-grace fields", () => {
     const metadata = setKanbanCardRunGuard({ unrelated: "value" }, "board-1", {
       enabled: false,
       wallClockLimitMinutes: 9999,
       maxDevReworkRounds: 0,
+      largeCardWallClockLimitMinutes: 99999,
+      softWarningMinutes: -3,
+      reviewGraceMinutes: 500,
     });
     expect(metadata.unrelated).toBe("value");
     expect(getKanbanCardRunGuard(metadata, "board-1")).toEqual({
       enabled: false,
       wallClockLimitMinutes: 1440,
       maxDevReworkRounds: 1,
+      largeCardWallClockLimitMinutes: 1440,
+      softWarningMinutes: 0,
+      reviewGraceMinutes: 120,
     });
     expect(getKanbanCardRunGuard(metadata, "board-2")).toEqual({
       enabled: true,
       wallClockLimitMinutes: 120,
       maxDevReworkRounds: 2,
+      largeCardWallClockLimitMinutes: 240,
+      softWarningMinutes: 10,
+      reviewGraceMinutes: 10,
     });
+
+    const custom = setKanbanCardRunGuard({}, "board-1", {
+      enabled: true,
+      wallClockLimitMinutes: 180,
+      maxDevReworkRounds: 2,
+      stepWallClockLimitMinutes: 30.9,
+      largeCardWallClockLimitMinutes: 300,
+      softWarningMinutes: 5,
+      reviewGraceMinutes: 15,
+    });
+    expect(getKanbanCardRunGuard(custom, "board-1")).toEqual({
+      enabled: true,
+      wallClockLimitMinutes: 180,
+      maxDevReworkRounds: 2,
+      stepWallClockLimitMinutes: 30,
+      largeCardWallClockLimitMinutes: 300,
+      softWarningMinutes: 5,
+      reviewGraceMinutes: 15,
+    });
+
+    const invalidStep = setKanbanCardRunGuard({}, "board-1", {
+      enabled: true,
+      wallClockLimitMinutes: 120,
+      maxDevReworkRounds: 2,
+      stepWallClockLimitMinutes: "bad" as unknown as number,
+    });
+    expect(getKanbanCardRunGuard(invalidStep, "board-1")).not.toHaveProperty("stepWallClockLimitMinutes");
   });
 });

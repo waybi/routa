@@ -6,6 +6,7 @@ import {getTerminalManager} from "@/core/acp/terminal-manager";
 import type {IProcessHandle} from "@/core/platform/interfaces";
 import {getServerBridge} from "@/core/platform";
 import {AgentRole} from "@/core/models/agent";
+import {signalProcessTree} from "@/core/acp/session-process-cleanup";
 
 /**
  * Manages a single ACP agent process and its JSON-RPC communication.
@@ -250,7 +251,8 @@ export class AcpProcess {
                 PWD: cwd,
                 OLDPWD: cwd,
             },
-            detached: false,
+            // POSIX: own process group so kill() can reap children the agent spawned.
+            detached: process.platform !== "win32",
             // On Windows, batch files (.cmd/.bat) cannot be spawned directly —
             // they must be run through the shell (cmd.exe /c ...).
             shell: needsShell(command),
@@ -298,7 +300,6 @@ export class AcpProcess {
             // still holds the session. Any exit Routa did not request counts.
             const unexpected = this._alive && this._sessionId !== null;
             this._alive = false;
-            this.clearForceKillTimer();
             if (unexpected) {
                 // Without this the session stayed `ready` forever and the
                 // board card read "idle" for a dead agent. Routed as a
@@ -572,22 +573,33 @@ export class AcpProcess {
         // synchronously) sees an intentional stop, not a crash.
         this._alive = false;
         // Never signal a child without a pid: Node keeps the handle of a
-        // failed spawn (ENOENT) with pid 0, and kill() then signals the whole
-        // process group — the Routa server itself.
-        if (this.process && isSignalable(this.process)) {
+        // failed spawn (ENOENT) with pid 0, and kill(-pid) / kill(0) then
+        // signals the whole process group — the Routa server itself.
+        const pid = this.process?.pid;
+        if (this.process && isSignalable(this.process) && typeof pid === "number" && pid > 0 && pid !== process.pid) {
             console.log(
-                `[AcpProcess:${this._config.displayName}] Killing process pid=${this.process.pid}`
+                `[AcpProcess:${this._config.displayName}] Killing process group pid=${pid} (signal=SIGTERM)`
             );
-            this.process.kill("SIGTERM");
+            signalProcessTree(pid, "SIGTERM", {
+                selfPid: process.pid,
+                protectedPids: [process.pid],
+                log: (line) => console.warn(line),
+            });
 
-            // Force kill after 5 seconds if still alive
+            // Force kill the whole group after 5 seconds so children that
+            // outlive the leader are reaped too.
             this.clearForceKillTimer();
             this.forceKillTimer = setTimeout(() => {
                 this.forceKillTimer = null;
-                if (this.process && isSignalable(this.process)) {
-                    this.process.kill("SIGKILL");
+                const currentPid = this.process?.pid;
+                if (typeof currentPid === "number" && currentPid > 0 && currentPid !== process.pid) {
+                    signalProcessTree(currentPid, "SIGKILL", {
+                        selfPid: process.pid,
+                        protectedPids: [process.pid],
+                    });
                 }
             }, 5000);
+            (this.forceKillTimer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
         }
         this._alive = false;
         this.pendingInteractiveRequests.clear();

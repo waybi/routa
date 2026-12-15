@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { EventEmitter } from "node:events";
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { IProcessHandle, WritableStreamLike } from "@/core/platform/interfaces";
 
@@ -52,6 +52,12 @@ describe("AcpProcess codex permission handling", () => {
     vi.clearAllMocks();
     isAvailableMock.mockReturnValue(true);
     spawnMock.mockReset();
+    // FakeProcess pid is not a real process: never send a real signal from unit tests.
+    vi.spyOn(process, "kill").mockImplementation(() => true);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   function createProcess(onNotification = vi.fn()) {
@@ -767,5 +773,102 @@ describe("AcpProcess startup timeout", () => {
     expect(resolveAcpStartupTimeoutMs({ command: "npx" }, {})).toBe(120_000);
     expect(resolveAcpStartupTimeoutMs({ command: "dsh" }, { [ACP_STARTUP_TIMEOUT_ENV]: "90000" })).toBe(90_000);
     expect(resolveAcpStartupTimeoutMs({ command: "dsh" }, { [ACP_STARTUP_TIMEOUT_ENV]: "nope" })).toBe(60_000);
+  });
+});
+
+describe("AcpProcess process-group lifecycle", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    isAvailableMock.mockReturnValue(true);
+    spawnMock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  async function startFake(pid = 43210) {
+    vi.useFakeTimers();
+    const fakeProcess = new FakeProcess();
+    fakeProcess.pid = pid;
+    spawnMock.mockReturnValue(fakeProcess);
+    const proc = new AcpProcess({ command: "dsh", args: [], cwd: "/tmp", displayName: "DSH" }, vi.fn());
+    const startPromise = proc.start();
+    await vi.advanceTimersByTimeAsync(500);
+    await startPromise;
+    return { proc, fakeProcess };
+  }
+
+  it("spawns detached on POSIX so the agent gets its own process group", async () => {
+    await startFake();
+    expect(spawnMock.mock.calls[0]?.[2]).toMatchObject({ detached: process.platform !== "win32" });
+    if (process.platform !== "win32") {
+      expect(spawnMock.mock.calls[0]?.[2]?.detached).toBe(true);
+    }
+  });
+
+  it("kill() sends SIGTERM to -pid and SIGKILL to -pid after 5 seconds", async () => {
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+    const { proc } = await startFake(43210);
+
+    proc.kill();
+    expect(killSpy).toHaveBeenCalledWith(-43210, "SIGTERM");
+    expect(killSpy).not.toHaveBeenCalledWith(43210, "SIGTERM");
+
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(killSpy.mock.calls.filter(([, signal]) => signal === "SIGKILL")).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(killSpy).toHaveBeenCalledWith(-43210, "SIGKILL");
+  });
+
+  it("falls back to the single pid when the group signal throws ESRCH", async () => {
+    const killSpy = vi.spyOn(process, "kill").mockImplementation((pid: number | string) => {
+      if (Number(pid) < 0) {
+        throw Object.assign(new Error("no such process group"), { code: "ESRCH" });
+      }
+      return true;
+    });
+    const { proc } = await startFake(43211);
+
+    proc.kill();
+    expect(killSpy).toHaveBeenCalledWith(-43211, "SIGTERM");
+    expect(killSpy).toHaveBeenCalledWith(43211, "SIGTERM");
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(killSpy).toHaveBeenCalledWith(-43211, "SIGKILL");
+    expect(killSpy).toHaveBeenCalledWith(43211, "SIGKILL");
+  });
+
+  it("never signals a missing/zero pid or the current Routa server pid", async () => {
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+    const failedStart = async (pid: number | undefined) => {
+      const fake = new FakeProcess();
+      fake.pid = pid;
+      spawnMock.mockReturnValueOnce(fake);
+      const proc = new AcpProcess({ command: "dsh", args: [], cwd: "/tmp", displayName: "DSH" }, vi.fn());
+      const settled = proc.start().catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(600);
+      await settled;
+      proc.kill();
+      await vi.advanceTimersByTimeAsync(5_000);
+      return proc;
+    };
+
+    vi.useFakeTimers();
+    await failedStart(undefined);
+    await failedStart(0);
+    expect(killSpy).not.toHaveBeenCalled();
+
+    const selfProc = new AcpProcess({ command: "dsh", args: [], cwd: "/tmp", displayName: "DSH" }, vi.fn());
+    const selfFake = new FakeProcess();
+    selfFake.pid = process.pid;
+    spawnMock.mockReturnValue(selfFake);
+    const startPromise = selfProc.start();
+    await vi.advanceTimersByTimeAsync(500);
+    await startPromise;
+    selfProc.kill();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(killSpy).not.toHaveBeenCalled();
   });
 });

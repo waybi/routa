@@ -479,8 +479,9 @@ export class AcpProcessManager {
         displayName: string,
         onNotification: NotificationHandler,
         sessionContext?: Omit<AcpSessionContext, "sessionId">,
+        extraEnv?: Record<string, string>,
     ): Promise<string> {
-        const config = buildConfigFromInline(command, args, cwd, displayName);
+        const config = buildConfigFromInline(command, args, cwd, displayName, extraEnv);
         const proc = new AcpProcess(config, onNotification);
         this.watchConfigOptions(proc, sessionId);
 

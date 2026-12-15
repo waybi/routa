@@ -33,6 +33,7 @@ import { blockedColumnOf } from "./attention-to-blocked";
 import {
   evaluateCardWallClockBudget,
   evaluateDevReworkCircuitBreaker,
+  logCardWallClockNotice,
 } from "./card-run-guard";
 import { getTaskLaneSession, markTaskLaneSessionStatus, upsertTaskLaneSession } from "./task-lane-history";
 import { buildLaneSessionBackfill } from "./lane-session-backfill";
@@ -292,6 +293,13 @@ async function killSessionViaProcessManager(sessionId: string): Promise<void> {
   await getAcpProcessManager().killSession(sessionId);
 }
 
+export type SweepCardProcesses = (params: { sessionId: string; cardId?: string; task?: Task }) => Promise<void>;
+
+function resolveLastActivityAt(sessionId?: string, fallback?: string): string | undefined {
+  const activity = sessionId ? getHttpSessionStore().getSessionActivity(sessionId) : undefined;
+  return activity?.lastMeaningfulActivityAt ?? activity?.lastActivityAt ?? fallback;
+}
+
 /** Callback to clean up a card's session queue entry before auto-advancing or recovering */
 export type CleanupCardSession = (cardId: string) => void;
 
@@ -369,6 +377,7 @@ export class KanbanWorkflowOrchestrator {
    */
   private departedLaneSessions = new Map<string, string>();
   private doneWorktreeCleanup?: DoneWorktreeCleanup;
+  private sweepCardProcesses?: SweepCardProcesses; private wallClockLogKeys = new Set<string>();
   private afterLaneEnd?: (cardId: string) => Promise<unknown>; // card 64f2e31c: route to Blocked
   /**
    * Worktree removals waiting for a deferred teardown session to end, keyed by
@@ -394,9 +403,7 @@ export class KanbanWorkflowOrchestrator {
 
   /** Start listening for column transition events */
   start(): void {
-    if (this.started) {
-      return;
-    }
+    if (this.started) return;
     this.eventBus.on(this.handlerKey, (event: AgentEvent) => {
       if (event.type === AgentEventType.COLUMN_TRANSITION) {
         void this.handleColumnTransition(event);
@@ -419,9 +426,7 @@ export class KanbanWorkflowOrchestrator {
 
   /** Stop listening */
   stop(): void {
-    if (!this.started) {
-      return;
-    }
+    if (!this.started) return;
     this.eventBus.off(this.handlerKey);
     this.activeAutomations.clear();
     this.rateLimitRetries.stopAll();
@@ -471,6 +476,7 @@ export class KanbanWorkflowOrchestrator {
     this.doneWorktreeCleanup = fn;
   }
   setAfterLaneEnd(fn: (cardId: string) => Promise<unknown>): void { this.afterLaneEnd = fn; }
+  setSweepCardProcesses(fn: SweepCardProcesses): void { this.sweepCardProcesses = fn; }
   private autoAdvanceGate?: AutoAdvanceGate; setAutoAdvanceGate(fn: AutoAdvanceGate): void { this.autoAdvanceGate = fn; } // card 29482e39: target deliveryRules
 
   /** Get all active automations */
@@ -536,15 +542,13 @@ export class KanbanWorkflowOrchestrator {
    * process, deferred while the session is still inside its turn.
    */
   private async windDownDepartedSession(sessionId: string, cardId: string, event: AgentEvent): Promise<void> {
-    if (!isInTurnEvent(event)) {
-      this.departedLaneSessions.delete(sessionId);
-    }
+    if (!isInTurnEvent(event)) this.departedLaneSessions.delete(sessionId);
     const task = await this.taskStore.get(cardId);
     if (task && getTaskLaneSession(task, sessionId)?.status === "running") {
       markTaskLaneSessionStatus(task, sessionId, "completed");
       await this.taskStore.save(task);
     }
-    await this.endFinishedStepSession(sessionId, event);
+    await this.endFinishedStepSession(sessionId, event, task);
   }
 
   private async handleColumnTransition(event: AgentEvent): Promise<void> {
@@ -558,9 +562,7 @@ export class KanbanWorkflowOrchestrator {
     // when the new column has no automation (e.g. move_card into Blocked), so
     // a late end of its session must not start, fail or recover a step there.
     // Runs before any await; a Review lane rerun (laneRerun) leaves its own lane.
-    if (data.fromColumnId !== data.toColumnId || data.laneRerun) {
-      this.leaveLane(data.cardId, data.fromColumnId);
-    }
+    if (data.fromColumnId !== data.toColumnId || data.laneRerun) this.leaveLane(data.cardId, data.fromColumnId);
     const board = await this.kanbanBoardStore.get(data.boardId);
     if (!board) return;
     const resolved = resolveTransitionAutomation(board, data);
@@ -595,12 +597,16 @@ export class KanbanWorkflowOrchestrator {
       }
     }
     if (task) {
+      const latestLane = task.laneSessions[task.laneSessions.length - 1];
+      const transitionSessionId = task.triggerSessionId ?? latestLane?.sessionId;
       const wallClock = evaluateCardWallClockBudget({
         task,
         stage: targetColumn.stage,
         blockedColumnId,
         config: cardRunGuard,
+        lastActivityAt: resolveLastActivityAt(transitionSessionId, latestLane?.lastActivityAt ?? latestLane?.startedAt),
       });
+      logCardWallClockNotice(this.wallClockLogKeys, { taskId: task.id, sessionId: transitionSessionId, result: wallClock });
       if (wallClock.exceeded && wallClock.lastSyncError && wallClock.conclusion) {
         await this.tripCardCircuitBreakerToBlocked({
           task,
@@ -758,9 +764,7 @@ export class KanbanWorkflowOrchestrator {
     boardId: string,
     column: { id: string; stage: KanbanColumnStage },
   ): Promise<KanbanLaneSessionWatchdog | undefined> {
-    if (shouldSuperviseStage(column.stage)) {
-      return undefined;
-    }
+    if (shouldSuperviseStage(column.stage)) return undefined;
     let watchdog = getDefaultKanbanLaneSessionWatchdog();
     try {
       watchdog = (await this.resolveLaneSessionWatchdog?.({
@@ -809,16 +813,12 @@ export class KanbanWorkflowOrchestrator {
     if (sessionToEnd) {
       this.cardEndedSessionIds.add(sessionToEnd);
       this.teardownSessionIds.add(sessionToEnd);
-      await this.killFailedSession(sessionToEnd);
+      await this.killFailedSession(sessionToEnd, task);
       if (getTaskLaneSession(task, sessionToEnd)?.status === "running") {
         markTaskLaneSessionStatus(task, sessionToEnd, "timed_out");
-        if (recoveryReason) {
-          upsertTaskLaneSession(task, { sessionId: sessionToEnd, recoveryReason });
-        }
+        if (recoveryReason) upsertTaskLaneSession(task, { sessionId: sessionToEnd, recoveryReason });
       }
-      if (!task.sessionIds.includes(sessionToEnd)) {
-        task.sessionIds.push(sessionToEnd);
-      }
+      if (!task.sessionIds.includes(sessionToEnd)) task.sessionIds.push(sessionToEnd);
     }
 
     this.activeAutomations.delete(task.id);
@@ -926,7 +926,7 @@ export class KanbanWorkflowOrchestrator {
         // A failed or timed-out session keeps its agent process alive (and its
         // memory) unless we end it. Kill it before any fallback/recovery starts
         // a new session; only the failed session id is targeted.
-        await this.killFailedSession(eventSessionId);
+        await this.killFailedSession(eventSessionId, task);
       }
 
       const completionSatisfied = await this.isCompletionSatisfied(task, automation, successEvent);
@@ -957,7 +957,7 @@ export class KanbanWorkflowOrchestrator {
           : successEvent && completionSatisfied
             ? "completed"
             : "failed";
-        markTaskLaneSessionStatus(task, eventSessionId, nextStatus);
+        markTaskLaneSessionStatus(task, eventSessionId, nextStatus, undefined, automation.stage === "review" ? { verdict: task.verificationVerdict, summary: task.verificationReport } : undefined);
         if (!successEvent || !completionSatisfied) {
           upsertTaskLaneSession(task, {
             sessionId: eventSessionId,
@@ -982,7 +982,7 @@ export class KanbanWorkflowOrchestrator {
           // this automation adopts its session once the queue starts it.
           automation.signaledSessionIds.add(eventSessionId);
           // Every step runs in its own new session; nothing reuses this one.
-          await this.endFinishedStepSession(eventSessionId, event);
+          await this.endFinishedStepSession(eventSessionId, event, task);
           return;
         }
         failedToAdvanceWithinLane = true;
@@ -1026,7 +1026,7 @@ export class KanbanWorkflowOrchestrator {
         const recovered = await this.recoverAutomation(cardId, automation, task, recoveryReason);
         if (recovered) {
           // Recovery runs in a new session; the abandoned one must not keep running.
-          await this.endFinishedStepSession(eventSessionId, event);
+          await this.endFinishedStepSession(eventSessionId, event, task);
           return;
         }
       }
@@ -1097,7 +1097,7 @@ export class KanbanWorkflowOrchestrator {
       }
 
       // The step is over whatever its outcome: end its process now (a retry gets a new session).
-      await this.endFinishedStepSession(eventSessionId, event);
+      await this.endFinishedStepSession(eventSessionId, event, task);
       if (task && !rateLimitPlan?.retryAt && automation.stage !== "blocked") await this.afterLaneEnd?.(cardId)?.catch((error: unknown) => console.warn("[WorkflowOrchestrator] afterLaneEnd failed", cardId, error));
 
       scheduleAutomationCleanup(this.activeAutomations, cardId, automation);
@@ -1134,7 +1134,7 @@ export class KanbanWorkflowOrchestrator {
         deferred = true;
         continue;
       }
-      await this.killTeardownSession(sessionId);
+      await this.killTeardownSession(sessionId, task);
     }
     const pending: PendingWorktreeCleanup = {
       taskId: task.id,
@@ -1150,15 +1150,11 @@ export class KanbanWorkflowOrchestrator {
 
   private async finishDeferredTeardown(event: AgentEvent): Promise<void> {
     const sessionId = typeof event.data?.sessionId === "string" ? event.data.sessionId : undefined;
-    if (!sessionId || !this.deferredTeardownSessionIds.has(sessionId)) {
-      return;
-    }
-    if (event.type === AgentEventType.REPORT_SUBMITTED || typeof event.data?.synthesizedBy === "string") {
-      return;
-    }
+    if (!sessionId || !this.deferredTeardownSessionIds.has(sessionId)) return;
+    if (event.type === AgentEventType.REPORT_SUBMITTED || typeof event.data?.synthesizedBy === "string") return;
     this.deferredTeardownSessionIds.delete(sessionId);
-    await this.killTeardownSession(sessionId);
     const pending = this.pendingWorktreeCleanup.get(sessionId);
+    await this.killTeardownSession(sessionId, pending ? await this.taskStore.get(pending.taskId) : undefined);
     if (pending) {
       this.pendingWorktreeCleanup.delete(sessionId);
       void this.runDoneWorktreeCleanup(pending);
@@ -1167,39 +1163,31 @@ export class KanbanWorkflowOrchestrator {
 
   /** Never throws and never writes the task: a cleanup failure must not re-run the lane. */
   private async runDoneWorktreeCleanup(pending: PendingWorktreeCleanup): Promise<void> {
-    if (!this.doneWorktreeCleanup) {
-      return;
-    }
+    if (!this.doneWorktreeCleanup) return;
     try {
       const task = await this.taskStore.get(pending.taskId);
-      if (!task) {
-        return;
-      }
+      if (!task) return;
       await this.doneWorktreeCleanup({ task, columnId: pending.columnId, automation: pending.automation });
     } catch (error) {
       console.warn(`[DoneWorktreeCleanup] card=${pending.taskId} result=failed reason=`, error);
     }
   }
 
-  private async killTeardownSession(sessionId: string): Promise<void> {
-    await this.endSessionProcess(sessionId, "of a finished card");
+  private async killTeardownSession(sessionId: string, task?: Task): Promise<void> {
+    await this.endSessionProcess(sessionId, "of a finished card", task);
   }
 
   /**
-   * End a session's agent process once. Kills go through the process
-   * manager, which marks the stop as intended, so the exit raises no failure
-   * event and cannot re-run a step (the 3054a54f trap).
+   * End a session's agent process once, then sweep residual processes of the
+   * card. Kills go through the process manager, which marks the stop as
+   * intended, so the exit raises no failure event and cannot re-run a step.
    */
-  private async endSessionProcess(sessionId: string, label: string): Promise<void> {
-    if (this.endedSessionIds.has(sessionId)) {
-      return;
-    }
+  private async endSessionProcess(sessionId: string, label: string, task?: Task): Promise<void> {
+    if (this.endedSessionIds.has(sessionId)) return;
     this.endedSessionIds.add(sessionId);
-    try {
-      await this.killSession(sessionId);
-    } catch (error) {
-      console.warn(`[WorkflowOrchestrator] Failed to end session ${sessionId} ${label}:`, error);
-    }
+    try { await this.killSession(sessionId); } catch (error) { console.warn(`[WorkflowOrchestrator] Failed to end session ${sessionId} ${label}:`, error); }
+    const cardId = task?.id ?? [...this.activeAutomations.values()].find((entry) => entry.sessionId === sessionId)?.cardId;
+    try { await this.sweepCardProcesses?.({ sessionId, cardId, task }); } catch (error) { console.warn(`[WorkflowOrchestrator] Failed to sweep residual processes for session ${sessionId}:`, error); }
   }
 
   /**
@@ -1208,7 +1196,7 @@ export class KanbanWorkflowOrchestrator {
    * its turn; that session is ended on its next lifecycle event so its final
    * writes are not cut off.
    */
-  private async endFinishedStepSession(sessionId: string, event: AgentEvent): Promise<void> {
+  private async endFinishedStepSession(sessionId: string, event: AgentEvent, task?: Task): Promise<void> {
     if (this.endedSessionIds.has(sessionId)) {
       return;
     }
@@ -1217,7 +1205,7 @@ export class KanbanWorkflowOrchestrator {
       return;
     }
     this.deferredTeardownSessionIds.delete(sessionId);
-    await this.endSessionProcess(sessionId, "after its step ended");
+    await this.endSessionProcess(sessionId, "after its step ended", task);
   }
 
   /** A failed Done lane ends every session of the card; failures they cause are teardown. */
@@ -1228,7 +1216,7 @@ export class KanbanWorkflowOrchestrator {
     }
     for (const sessionId of sessionIds) {
       this.deferredTeardownSessionIds.delete(sessionId);
-      await this.endSessionProcess(sessionId, "of a card whose Done lane failed");
+      await this.endSessionProcess(sessionId, "of a card whose Done lane failed", task);
     }
   }
 
@@ -1263,9 +1251,9 @@ export class KanbanWorkflowOrchestrator {
     return Boolean(laneSession?.columnId && laneSession.columnId !== task.columnId);
   }
 
-  private async killFailedSession(sessionId: string): Promise<void> {
+  private async killFailedSession(sessionId: string, task?: Task): Promise<void> {
     this.deferredTeardownSessionIds.delete(sessionId);
-    await this.endSessionProcess(sessionId, "after it failed");
+    await this.endSessionProcess(sessionId, "after it failed", task);
   }
 
   private async scanForInactiveSessions(): Promise<void> {
@@ -1288,6 +1276,9 @@ export class KanbanWorkflowOrchestrator {
 
       const sessionId = automation.sessionId;
       if (automation.signaledSessionIds.has(sessionId)) continue;
+      const sessionRecord = sessionStore.getSession(sessionId);
+      const activity = sessionStore.getSessionActivity(sessionId);
+      const lastActivityAt = activity?.lastMeaningfulActivityAt ?? activity?.lastActivityAt ?? sessionRecord?.createdAt ?? automation.startedAt.toISOString();
 
       // Single-card wall-clock budget: stop active automation and move to Blocked
       // even if the agent is still emitting activity.
@@ -1306,7 +1297,9 @@ export class KanbanWorkflowOrchestrator {
               activeAutomationStartedAt: automation.startedAt,
               config: cardRunGuard,
               now,
+              lastActivityAt,
             });
+            logCardWallClockNotice(this.wallClockLogKeys, { taskId: task.id, sessionId, result: wallClock });
             if (wallClock.exceeded && wallClock.lastSyncError && wallClock.conclusion) {
               sessionStore.markSessionTimedOut(sessionId, wallClock.conclusion);
               automation.signaledSessionIds.add(sessionId);
@@ -1341,7 +1334,6 @@ export class KanbanWorkflowOrchestrator {
         }
       }
 
-      const sessionRecord = sessionStore.getSession(sessionId);
       if (recovery && sessionRecord?.acpStatus === "error") {
         automation.signaledSessionIds.add(sessionId);
         await this.killFailedSession(sessionId);
@@ -1360,11 +1352,6 @@ export class KanbanWorkflowOrchestrator {
         continue;
       }
 
-      const activity = sessionStore.getSessionActivity(sessionId);
-      const lastActivityAt = activity?.lastMeaningfulActivityAt
-        ?? activity?.lastActivityAt
-        ?? sessionRecord?.createdAt
-        ?? automation.startedAt.toISOString();
       const lastActivityMs = Date.parse(lastActivityAt);
       if (!Number.isFinite(lastActivityMs)) continue;
 
@@ -1427,12 +1414,8 @@ export class KanbanWorkflowOrchestrator {
     automation: ActiveAutomation,
     successEvent: boolean,
   ): Promise<boolean> {
-    if (!successEvent) {
-      return false;
-    }
-    if (automation.supervision.mode !== "ralph_loop") {
-      return true;
-    }
+    if (!successEvent) return false;
+    if (automation.supervision.mode !== "ralph_loop") return true;
 
     switch (automation.supervision.completionRequirement) {
       case "completion_summary":
@@ -1451,15 +1434,9 @@ export class KanbanWorkflowOrchestrator {
     event: AgentEvent,
     completionSatisfied: boolean,
   ): Promise<boolean> {
-    if (!isRecoveryMode(automation.supervision.mode)) {
-      return false;
-    }
-    if (task.columnId !== automation.columnId) {
-      return false;
-    }
-    if (automation.recoveryAttempts >= automation.supervision.maxRecoveryAttempts) {
-      return false;
-    }
+    if (!isRecoveryMode(automation.supervision.mode)) return false;
+    if (task.columnId !== automation.columnId) return false;
+    if (automation.recoveryAttempts >= automation.supervision.maxRecoveryAttempts) return false;
 
     if (event.type === AgentEventType.AGENT_TIMEOUT || event.type === AgentEventType.AGENT_FAILED) {
       return true;
@@ -1476,14 +1453,9 @@ export class KanbanWorkflowOrchestrator {
     task: Task,
     nextStepIndex: number,
   ): Promise<AutomationStepStart> {
-    if (!this.createSession) {
-      return "failed";
-    }
-
+    if (!this.createSession) return "failed";
     const nextStep = automation.steps[nextStepIndex];
-    if (!nextStep) {
-      return "failed";
-    }
+    if (!nextStep) return "failed";
 
     const guard = await skipStaleNextStep({ taskStore: this.taskStore, task, cardId, automation, automations: this.activeAutomations, sessions: getHttpSessionStore() });
     if (guard.skip) return "skipped";
@@ -1499,13 +1471,16 @@ export class KanbanWorkflowOrchestrator {
         this.resolveCardRunGuardConfig(automation.workspaceId, automation.boardId),
       ]);
       if (board) {
+        const laneSession = getTaskLaneSession(task, automation.sessionId);
         const wallClock = evaluateCardWallClockBudget({
           task,
           stage: automation.stage,
           blockedColumnId: blockedColumnOf(board),
           activeAutomationStartedAt: automation.startedAt,
           config: cardRunGuard,
+          lastActivityAt: resolveLastActivityAt(automation.sessionId, laneSession?.lastActivityAt ?? laneSession?.startedAt),
         });
+        logCardWallClockNotice(this.wallClockLogKeys, { taskId: task.id, sessionId: automation.sessionId, result: wallClock });
         if (wallClock.exceeded && wallClock.lastSyncError && wallClock.conclusion) {
           await this.tripCardCircuitBreakerToBlocked({
             task,
@@ -1570,9 +1545,7 @@ export class KanbanWorkflowOrchestrator {
     task: Task,
     reason: TaskLaneSessionRecoveryReason,
   ): Promise<boolean> {
-    if (!this.createSession || !isRecoveryMode(automation.supervision.mode)) {
-      return false;
-    }
+    if (!this.createSession || !isRecoveryMode(automation.supervision.mode)) return false;
 
     const previousSessionId = automation.sessionId;
     automation.recoveryAttempts += 1;
@@ -1645,9 +1618,7 @@ export class KanbanWorkflowOrchestrator {
       recoveryReason?: TaskLaneSessionRecoveryReason;
     },
   ): AutomationSessionSupervisionContext | undefined {
-    if (!isRecoveryMode(automation.supervision.mode)) {
-      return undefined;
-    }
+    if (!isRecoveryMode(automation.supervision.mode)) return undefined;
     return {
       attempt: automation.attempt,
       mode: automation.supervision.mode,
@@ -1694,9 +1665,7 @@ export class KanbanWorkflowOrchestrator {
   }
 
   private async notifyKanbanAgent(params: RecoveryNotificationParams): Promise<void> {
-    if (!this.sendKanbanSessionPrompt) {
-      return;
-    }
+    if (!this.sendKanbanSessionPrompt) return;
     if (this.endedSessionIds.has(params.sessionId)) {
       // Prompting a session whose process Routa ended re-spawns an agent for
       // it that no lane tracks.
@@ -1746,9 +1715,7 @@ export class KanbanWorkflowOrchestrator {
       let task = await this.taskStore.get(cardId);
       if (!task) return;
 
-      if (task.columnId !== automation.columnId) {
-        return;
-      }
+      if (task.columnId !== automation.columnId) return;
 
       const currentColumn = board.columns.find((column) => column.id === automation.columnId);
       if (!currentColumn) return;

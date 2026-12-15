@@ -37,7 +37,9 @@ import {
   getKanbanLaneSessionWatchdog,
 } from "./board-session-supervision";
 import { getKanbanAutoProvider } from "./board-auto-provider";
-import { getLatestLaneSessionForColumn, upsertTaskLaneSession } from "./task-lane-history";
+import { getLatestLaneSessionForColumn, getTaskLaneSession, upsertTaskLaneSession } from "./task-lane-history";
+import { resolveGitHeadSha } from "./rework-delta";
+import { sweepResidualCardProcesses } from "../acp/session-process-cleanup";
 import { findLiveColumnSession } from "./lane-live-session";
 import {
   classifyRetryableEnvironmentFailure,
@@ -513,6 +515,8 @@ async function startKanbanTaskSession(
       nextTask.sessionIds.push(triggerResult.sessionId);
     }
     const currentColumn = board?.columns.find((column) => column.id === nextTask.columnId);
+    const isReviewColumn = currentColumn?.stage === "review" || (!currentColumn && nextTask.columnId === "review");
+    const reviewedHeadSha = isReviewColumn ? await resolveGitHeadSha(worktreeCwd) : undefined;
     upsertTaskLaneSession(nextTask, {
       sessionId: triggerResult.sessionId,
       worktreeId: nextTask.worktreeId,
@@ -537,6 +541,7 @@ async function startKanbanTaskSession(
       loopMode: params.supervision?.mode,
       completionRequirement: params.supervision?.completionRequirement,
       objective: params.supervision?.objective ?? nextTask.objective,
+      ...(reviewedHeadSha ? { reviewedHeadSha } : {}),
       recoveredFromSessionId: params.supervision?.recoveredFromSessionId,
       recoveryReason: params.manualRerun ? "manual_rerun" : params.supervision?.recoveryReason,
       // Card 59f5b059: a Blocked run keeps its reason (lastSyncError is cleared below).
@@ -774,6 +779,26 @@ export function startWorkflowOrchestrator(system: RoutaSystem): void {
       transport: params.transport === "a2a" ? "a2a" : "acp",
       artifactStore: system.artifactStore,
     });
+  });
+  orchestrator.setSweepCardProcesses(async ({ sessionId, cardId, task }) => {
+    try {
+      const resolvedTask = task ?? (cardId ? await system.taskStore.get(cardId) : undefined);
+      const laneSession = resolvedTask ? getTaskLaneSession(resolvedTask, sessionId) : undefined;
+      const mainRepoPaths = [
+        resolvedTask?.deliverySnapshot?.repoPath,
+        resolvedTask?.jitContextSnapshot?.repoPath,
+      ].filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+      const { getAcpProcessManager } = await import("../acp/processer");
+      await sweepResidualCardProcesses({
+        cardId: resolvedTask?.id ?? cardId,
+        sessionId,
+        worktreePath: laneSession?.cwd,
+        protectedPids: [process.pid, ...getAcpProcessManager().getTrackedPids()],
+        mainRepoPaths,
+      });
+    } catch (error) {
+      console.warn("[WorkflowOrchestrator] residual process sweep failed:", error);
+    }
   });
   orchestrator.setDoneWorktreeCleanup(async ({ task, columnId, automation }) => {
     await runDoneWorktreeCleanup(

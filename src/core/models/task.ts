@@ -169,6 +169,12 @@ export interface TaskLaneSession {
   completionRequirement?: TaskLaneSessionCompletionRequirement;
   objective?: string;
   lastActivityAt?: string;
+  /** HEAD commit of the card worktree when this Review session started (baseline for Rework Delta). */
+  reviewedHeadSha?: string;
+  /** Review verdict recorded when this Review session ended. */
+  reviewVerdict?: string;
+  /** Rejection / approval summary recorded when this Review session ended. */
+  reviewSummary?: string;
   recoveredFromSessionId?: string;
   recoveryReason?: TaskLaneSessionRecoveryReason;
   /** ISO time a rate-limited run is planned to be re-run (recoveryReason "rate_limited"). */
