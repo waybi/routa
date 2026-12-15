@@ -112,7 +112,7 @@ function seedCard(options: {
     specialistId: s.specialistId,
     specialistName: s.specialistName,
     status: i === triggerStepIndex ? "running" as const : "completed" as const,
-    startedAt: `2026-10-24T00:0${i}:00.000Z`,
+    startedAt: new Date(Date.now() - (steps.length - i) * 60_000).toISOString(),
   })));
   taskStore.get.mockResolvedValue(task);
   system.kanbanBoardStore.get = vi.fn().mockResolvedValue({
@@ -216,17 +216,23 @@ describe("PATCH /api/tasks/[taskId] blocked exit from lanes with pending steps",
   describe("C6: review convergence without columnId", () => {
     const threeSteps = [...LANES.review, step("high-risk-reviewer", "高风险复核员", "GATE")];
 
-    it.each(["BLOCKED", "APPROVED"] as const)(
-      "%s while step 3 never ran: convergence keeps the card in review",
-      async (verdict) => {
-        seedCard({ columnId: "review", steps: threeSteps, triggerStepIndex: 1, verificationVerdict: verdict as Task["verificationVerdict"] });
+    it("APPROVED while step 3 never ran: convergence keeps the card in review", async () => {
+      seedCard({ columnId: "review", steps: threeSteps, triggerStepIndex: 1, verificationVerdict: "APPROVED" as Task["verificationVerdict"] });
 
-        const { status, data } = await patch({ retryTrigger: true });
+      const { status, data } = await patch({ retryTrigger: true });
 
-        expect(status).toBe(200);
-        expect(data.task.columnId).toBe("review");
-      },
-    );
+      expect(status).toBe(200);
+      expect(data.task.columnId).toBe("review");
+    });
+
+    it("BLOCKED while step 3 never ran: convergence short-circuits to blocked", async () => {
+      seedCard({ columnId: "review", steps: threeSteps, triggerStepIndex: 1, verificationVerdict: "BLOCKED" as Task["verificationVerdict"] });
+
+      const { status, data } = await patch({ retryTrigger: true });
+
+      expect(status).toBe(200);
+      expect(data.task.columnId).toBe("blocked");
+    });
 
     // Stale trigger: the guard still sees Review Guard (step 2) while the
     // convergence, after retryTrigger clears the trigger, sees step 3 as last.
@@ -238,7 +244,7 @@ describe("PATCH /api/tasks/[taskId] blocked exit from lanes with pending steps",
       role: s.role,
       specialistId: s.specialistId,
       status: i === 2 ? "running" as const : "completed" as const,
-      startedAt: `2026-10-24T00:0${i}:00.000Z`,
+      startedAt: new Date(Date.now() - (threeSteps.length - i) * 60_000).toISOString(),
     }));
 
     it("BLOCKED converges to blocked and passes the guard", async () => {

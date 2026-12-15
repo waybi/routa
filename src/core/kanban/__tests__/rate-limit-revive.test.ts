@@ -51,13 +51,14 @@ afterAll(() => {
 });
 
 function lane(sessionId: string, columnId: string, stepIndex: number, extra: Partial<TaskLaneSession>): TaskLaneSession {
+  const now = Date.now();
   return {
     sessionId,
     columnId,
     stepIndex,
     status: "failed",
-    startedAt: "2026-10-23T09:00:00.000Z",
-    completedAt: "2026-10-23T09:01:00.000Z",
+    startedAt: new Date(now - 30 * 60_000).toISOString(),
+    completedAt: new Date(now - 29 * 60_000).toISOString(),
     ...extra,
   };
 }

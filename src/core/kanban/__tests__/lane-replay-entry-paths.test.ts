@@ -119,16 +119,18 @@ async function recordOf(cardId: string, sessionId: string): Promise<TaskLaneSess
 
 describe("f2b2621a C7: GET /api/kanban/boards reads only; POST revive starts once", () => {
   it("two GETs: 0 starts, lane_sessions and updatedAt unchanged; then POST revive: 1 start", async () => {
+    const startedAt = new Date(Date.now() - 10 * 60_000).toISOString();
+    const completedAt = new Date(Date.now() - 9 * 60_000).toISOString();
     const laneSessions: TaskLaneSession[] = [{
       sessionId: "old-dev",
       columnId: "dev",
       stepIndex: 0,
       status: "timed_out",
       recoveryReason: "restart_interrupted",
-      startedAt: "2026-10-24T00:00:00.000Z",
-      completedAt: "2026-10-24T00:10:00.000Z",
+      startedAt,
+      completedAt,
     }];
-    await saveCard("idle", "dev", { laneSessions, updatedAt: new Date("2026-10-24T00:10:00.000Z") });
+    await saveCard("idle", "dev", { laneSessions, updatedAt: new Date(completedAt) });
     const before = await card("idle");
 
     for (let read = 0; read < 2; read += 1) {
@@ -157,8 +159,8 @@ describe("f2b2621a F4: update_task APPROVED auto-move ends every lane record", (
       assignedSpecialistId: "review-guard",
       sessionIds: ["qa-1", "guard-1"],
       laneSessions: [
-        { sessionId: "qa-1", columnId: "review", stepIndex: 0, role: "GATE", status: "completed", startedAt: "2026-10-24T00:00:00.000Z" },
-        { sessionId: "guard-1", columnId: "review", stepIndex: 1, role: "GATE", status: "running", startedAt: "2026-10-24T00:05:00.000Z" },
+        { sessionId: "qa-1", columnId: "review", stepIndex: 0, role: "GATE", status: "completed", startedAt: new Date(Date.now() - 10 * 60_000).toISOString() },
+        { sessionId: "guard-1", columnId: "review", stepIndex: 1, role: "GATE", status: "running", startedAt: new Date(Date.now() - 5 * 60_000).toISOString() },
       ],
     });
     const tools = new AgentTools(new InMemoryAgentStore(), new InMemoryConversationStore(), h.system.taskStore, h.system.eventBus);

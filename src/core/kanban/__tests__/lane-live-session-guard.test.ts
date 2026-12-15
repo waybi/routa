@@ -68,7 +68,7 @@ const COLUMNS: KanbanColumn[] = [
 ];
 
 function laneEntry(sessionId: string, columnId: string, status: TaskLaneSession["status"], extra: Partial<TaskLaneSession> = {}): TaskLaneSession {
-  return { sessionId, columnId, stepIndex: 0, status, startedAt: "2026-10-29T00:00:00.000Z", ...extra };
+  return { sessionId, columnId, stepIndex: 0, status, startedAt: new Date().toISOString(), ...extra };
 }
 
 async function saveCard(id: string, columnId: string, laneSessions: TaskLaneSession[]): Promise<Task> {

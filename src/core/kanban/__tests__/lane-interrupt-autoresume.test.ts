@@ -58,7 +58,7 @@ import { GET as getBoards } from "@/app/api/kanban/boards/route";
 
 const WS = "default";
 const BOARD = "board-auto";
-const YESTERDAY = "2026-10-25T17:57:00.000Z";
+const YESTERDAY = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
 
 const STEPS: Record<string, string[]> = {
   todo: ["todo-orchestrator", "contract-setter"],
@@ -113,6 +113,7 @@ function ended(
   recoveryReason?: TaskLaneSession["recoveryReason"],
   extra: Partial<TaskLaneSession> = {},
 ): TaskLaneSession {
+  const now = Date.now();
   return {
     sessionId,
     columnId,
@@ -121,8 +122,8 @@ function ended(
     specialistId: STEPS[columnId]?.[stepIndex],
     status,
     recoveryReason,
-    startedAt: "2026-10-26T17:40:00.000Z",
-    completedAt: "2026-10-26T17:57:00.000Z",
+    startedAt: new Date(now - 20 * 60_000).toISOString(),
+    completedAt: new Date(now - 3 * 60_000).toISOString(),
     ...extra,
   };
 }

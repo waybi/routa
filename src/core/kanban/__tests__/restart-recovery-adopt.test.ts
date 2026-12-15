@@ -88,7 +88,7 @@ describe("revive hands the next lane step to the workflow orchestrator", () => {
         status: "completed" as const,
         stepId: "first",
         stepIndex: 0,
-        startedAt: "2026-10-23T08:00:00.000Z",
+        startedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
       }],
       ...lane.card,
     };
@@ -233,7 +233,7 @@ describe("revive hands the next lane step to the workflow orchestrator", () => {
   it("follows the lane revive restarts through a column transition (interrupted step)", async () => {
     const { system, card, emitCompleted, revive } = await setup("5", {
       laneSessions: [
-        { sessionId: "card-v:0:old", columnId: "todo", status: "running", stepIndex: 0, startedAt: "2026-10-23T08:00:00.000Z" },
+        { sessionId: "card-v:0:old", columnId: "todo", status: "running", stepIndex: 0, startedAt: new Date(Date.now() - 10 * 60_000).toISOString() },
       ],
     });
 

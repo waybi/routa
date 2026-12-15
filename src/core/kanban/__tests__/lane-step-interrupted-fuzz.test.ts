@@ -115,7 +115,7 @@ function generateCase(rand: () => number, index: number, historyInCurrentColumn:
   const stepCount = current.automation!.steps!.length;
   const interruptedStep = Math.floor(rand() * stepCount);
   const history: TaskLaneSession[] = [];
-  let at = Date.UTC(2026, 9, 23, 8);
+  let at = Date.now() - 30 * 60_000;
   for (const column of columns) {
     if (column.id === current.id && !historyInCurrentColumn) continue;
     const runs = Math.floor(rand() * 3);
@@ -263,7 +263,7 @@ describe("F3: random cross-check of interrupted lane steps", () => {
         columnId: c.currentColumn,
         stepIndex: c.interruptedStep,
         status: "running",
-        startedAt: new Date(Date.UTC(2026, 9, 23, 20, 23)).toISOString(),
+        startedAt: new Date(Date.now() - 5 * 60_000).toISOString(),
       };
       await saveCase(system, c, [...c.history, interrupted], interrupted.sessionId);
       cases.push({ c, interrupted });

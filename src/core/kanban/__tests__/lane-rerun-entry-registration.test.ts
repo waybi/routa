@@ -80,7 +80,7 @@ const COLUMNS: KanbanColumn[] = [
 ];
 
 function laneEntry(sessionId: string, columnId: string, stepIndex: number, status: TaskLaneSession["status"], extra: Partial<TaskLaneSession> = {}): TaskLaneSession {
-  return { sessionId, columnId, stepIndex, status, startedAt: "2026-10-23T12:00:00.000Z", ...extra };
+  return { sessionId, columnId, stepIndex, status, startedAt: new Date().toISOString(), ...extra };
 }
 
 async function setup() {

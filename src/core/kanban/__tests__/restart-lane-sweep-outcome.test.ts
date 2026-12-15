@@ -27,36 +27,40 @@ import { resetWorkflowOrchestrator, startWorkflowOrchestrator } from "../workflo
 
 type HistoryEntry = { update: Record<string, unknown>; createdAt?: string };
 
-const T_END = "2026-10-23T11:38:12.345Z";
+// Anchored to the real clock so the default 120-minute card wall-clock budget
+// never treats these fixtures as expired.
+const T_END_MS = Date.now() - 10 * 60_000;
+const T_END = new Date(T_END_MS).toISOString();
+const at = (offsetMs: number) => new Date(T_END_MS + offsetMs).toISOString();
 
 const HISTORY: Record<string, HistoryEntry[]> = {
   end_turn: [
-    { update: { sessionUpdate: "user_message" }, createdAt: "2026-10-23T11:31:00.000Z" },
-    { update: { sessionUpdate: "tool_call", title: "git push" }, createdAt: "2026-10-23T11:35:00.000Z" },
+    { update: { sessionUpdate: "user_message" }, createdAt: at(-7 * 60_000) },
+    { update: { sessionUpdate: "tool_call", title: "git push" }, createdAt: at(-3 * 60_000) },
     { update: { sessionUpdate: "turn_complete", stopReason: "end_turn" }, createdAt: T_END },
     // The process exits after the turn (Routa ended it): not a failure of the step.
-    { update: { sessionUpdate: "error", error: { code: "process_exited", message: "process exited unexpectedly (code=0, signal=null)" } }, createdAt: "2026-10-23T11:38:20.000Z" },
+    { update: { sessionUpdate: "error", error: { code: "process_exited", message: "process exited unexpectedly (code=0, signal=null)" } }, createdAt: at(8_000) },
   ],
   end_turn_no_time: [
     { update: { sessionUpdate: "user_message" } },
     { update: { sessionUpdate: "turn_complete", stopReason: "end_turn" } },
   ],
   error: [
-    { update: { sessionUpdate: "user_message" }, createdAt: "2026-10-23T11:31:00.000Z" },
+    { update: { sessionUpdate: "user_message" }, createdAt: at(-7 * 60_000) },
     { update: { sessionUpdate: "error", error: { code: "prompt_failed_after_timeout", message: "turn failed: boom" } }, createdAt: T_END },
   ],
   cancelled: [
-    { update: { sessionUpdate: "user_message" }, createdAt: "2026-10-23T11:31:00.000Z" },
+    { update: { sessionUpdate: "user_message" }, createdAt: at(-7 * 60_000) },
     { update: { sessionUpdate: "turn_complete", stopReason: "cancelled" }, createdAt: T_END },
   ],
   exit_nonzero: [
-    { update: { sessionUpdate: "user_message" }, createdAt: "2026-10-23T11:31:00.000Z" },
-    { update: { sessionUpdate: "tool_call", title: "npm test" }, createdAt: "2026-10-23T11:33:00.000Z" },
+    { update: { sessionUpdate: "user_message" }, createdAt: at(-7 * 60_000) },
+    { update: { sessionUpdate: "tool_call", title: "npm test" }, createdAt: at(-5 * 60_000) },
     { update: { sessionUpdate: "error", error: { code: "process_exited", message: "process exited unexpectedly (code=1, signal=null)" } }, createdAt: T_END },
   ],
   no_end: [
-    { update: { sessionUpdate: "user_message" }, createdAt: "2026-10-23T11:31:00.000Z" },
-    { update: { sessionUpdate: "tool_call", title: "npm test" }, createdAt: "2026-10-23T11:33:00.000Z" },
+    { update: { sessionUpdate: "user_message" }, createdAt: at(-7 * 60_000) },
+    { update: { sessionUpdate: "tool_call", title: "npm test" }, createdAt: at(-5 * 60_000) },
   ],
 };
 
@@ -74,7 +78,7 @@ function options(reader: ReturnType<typeof historyReader>) {
 }
 
 function running(sessionId: string, columnId: string, stepIndex: number): TaskLaneSession {
-  return { sessionId, columnId, stepIndex, status: "running", startedAt: "2026-10-23T11:30:00.000Z" };
+  return { sessionId, columnId, stepIndex, status: "running", startedAt: at(-2 * 60_000) };
 }
 
 async function newSystem(): Promise<RoutaSystem> {

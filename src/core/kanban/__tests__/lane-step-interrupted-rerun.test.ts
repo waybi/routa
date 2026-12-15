@@ -242,10 +242,10 @@ describe("F2: rerun behavior that must not change", () => {
     const h = await createLaneHarness("review", triggerAssignedTaskAgentMock, {
       card: {
         laneSessions: [
-          { sessionId: "old-qa", columnId: "review", stepIndex: 0, status: "completed", startedAt: "2026-10-23T08:00:00.000Z" },
+          { sessionId: "old-qa", columnId: "review", stepIndex: 0, status: "completed", startedAt: new Date(Date.now() - 20 * 60_000).toISOString() },
           // Card 79804de2: the restart-interrupted guard run no longer counts
           // toward the limit (AC3), so a real failed run makes the third.
-          { sessionId: "old-guard", columnId: "review", stepIndex: 1, status: "failed", recoveryReason: "agent_failed", startedAt: "2026-10-23T08:10:00.000Z" },
+          { sessionId: "old-guard", columnId: "review", stepIndex: 1, status: "failed", recoveryReason: "agent_failed", startedAt: new Date(Date.now() - 10 * 60_000).toISOString() },
         ],
       },
     });
@@ -271,8 +271,8 @@ describe("F2: rerun behavior that must not change", () => {
           stepIndex: 0,
           status: "timed_out",
           recoveryReason: "watchdog_inactivity",
-          startedAt: "2026-10-23T08:00:00.000Z",
-          completedAt: "2026-10-23T08:20:00.000Z",
+          startedAt: new Date(Date.now() - 20 * 60_000).toISOString(),
+          completedAt: new Date(Date.now() - 1 * 60_000).toISOString(),
         }],
       },
     });

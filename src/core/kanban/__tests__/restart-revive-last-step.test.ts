@@ -52,15 +52,22 @@ import {
 
 type HistoryEntry = { update: Record<string, unknown>; createdAt?: string };
 
-const T_END = "2026-10-24T01:00:00.000Z";
+// Anchored to the real clock so the default 120-minute card wall-clock budget
+// never treats these fixtures as expired.
+const NOW_MS = Date.now();
+const minutesAgo = (minutes: number) => new Date(NOW_MS - minutes * 60_000).toISOString();
+const T_END = minutesAgo(8);
+const T_TOOL_CALL = minutesAgo(9);
+const T_RECORD_STARTED = minutesAgo(10);
+const T_RECORD_COMPLETED = minutesAgo(9);
 
 const HISTORY: Record<"end_turn" | "no_end", HistoryEntry[]> = {
   end_turn: [
-    { update: { sessionUpdate: "tool_call", title: "npm test" }, createdAt: "2026-10-24T00:50:00.000Z" },
+    { update: { sessionUpdate: "tool_call", title: "npm test" }, createdAt: T_TOOL_CALL },
     { update: { sessionUpdate: "turn_complete", stopReason: "end_turn" }, createdAt: T_END },
   ],
   no_end: [
-    { update: { sessionUpdate: "tool_call", title: "npm test" }, createdAt: "2026-10-24T00:50:00.000Z" },
+    { update: { sessionUpdate: "tool_call", title: "npm test" }, createdAt: T_TOOL_CALL },
   ],
 };
 
@@ -126,8 +133,8 @@ function record(sessionId: string, columnId: string, stepIndex: number, status: 
     columnId,
     stepIndex,
     status,
-    startedAt: "2026-10-24T00:40:00.000Z",
-    ...(status === "running" ? {} : { completedAt: "2026-10-24T00:45:00.000Z" }),
+    startedAt: T_RECORD_STARTED,
+    ...(status === "running" ? {} : { completedAt: T_RECORD_COMPLETED }),
   };
 }
 
