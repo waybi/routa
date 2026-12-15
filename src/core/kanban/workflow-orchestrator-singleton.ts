@@ -11,6 +11,7 @@ import {
   type CreateAutomationSessionResult,
 } from "./workflow-orchestrator";
 import { v4 as uuidv4 } from "uuid";
+import path from "node:path";
 import type { RoutaSystem } from "../routa-system";
 import type {
   KanbanAutomationStep,
@@ -39,7 +40,10 @@ import {
 import { getKanbanAutoProvider } from "./board-auto-provider";
 import { getLatestLaneSessionForColumn, getTaskLaneSession, upsertTaskLaneSession } from "./task-lane-history";
 import { resolveGitHeadSha } from "./rework-delta";
-import { sweepResidualCardProcesses } from "../acp/session-process-cleanup";
+import {
+  resolveCurrentProcessWhitelistPids,
+  sweepResidualCardProcesses,
+} from "../acp/session-process-cleanup";
 import { findLiveColumnSession } from "./lane-live-session";
 import {
   classifyRetryableEnvironmentFailure,
@@ -784,16 +788,30 @@ export function startWorkflowOrchestrator(system: RoutaSystem): void {
     try {
       const resolvedTask = task ?? (cardId ? await system.taskStore.get(cardId) : undefined);
       const laneSession = resolvedTask ? getTaskLaneSession(resolvedTask, sessionId) : undefined;
+      const worktree = resolvedTask?.worktreeId
+        ? await system.worktreeStore.get(resolvedTask.worktreeId)
+        : undefined;
+      const codebase = worktree ? await system.codebaseStore.get(worktree.codebaseId) : undefined;
+      const targetWorktrees = [worktree?.worktreePath, laneSession?.cwd]
+        .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+        .map((entry) => path.resolve(entry));
       const mainRepoPaths = [
+        codebase?.repoPath,
         resolvedTask?.deliverySnapshot?.repoPath,
         resolvedTask?.jitContextSnapshot?.repoPath,
-      ].filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+      ].filter((entry): entry is string => {
+        if (typeof entry !== "string" || entry.trim().length === 0) return false;
+        const candidate = path.resolve(entry);
+        return !targetWorktrees.some((target) =>
+          candidate === target || candidate.startsWith(`${target}${path.sep}`));
+      });
+      const whitelistPids = await resolveCurrentProcessWhitelistPids();
       const { getAcpProcessManager } = await import("../acp/processer");
       await sweepResidualCardProcesses({
         cardId: resolvedTask?.id ?? cardId,
         sessionId,
         worktreePath: laneSession?.cwd,
-        protectedPids: [process.pid, ...getAcpProcessManager().getTrackedPids()],
+        protectedPids: [process.pid, ...whitelistPids, ...getAcpProcessManager().getTrackedPids()],
         mainRepoPaths,
       });
     } catch (error) {

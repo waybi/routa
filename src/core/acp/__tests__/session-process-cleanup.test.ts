@@ -3,8 +3,14 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   buildSessionProcessEnv,
+  collectAncestorPids,
+  collectProcessGroupPids,
+  collectProcessTreeWhitelistPids,
   isProtectedServiceCommand,
+  listProcessesForCleanup,
+  parseCleanupPsOutput,
   parsePidFileContent,
+  resolveCurrentProcessWhitelistPids,
   resolveDefaultCardPidDir,
   signalProcessTree,
   sweepResidualCardProcesses,
@@ -180,6 +186,97 @@ describe("validateExclusiveWorktreePath", () => {
     expect(validateExclusiveWorktreePath("relative/worktrees/x")).toBeUndefined();
     expect(validateExclusiveWorktreePath("/")).toBeUndefined();
   });
+
+  it("requires the worktree leaf to belong to the target card id", () => {
+    const longCardId = "5d392432-4f0d-4677-960c-dcc1aacc4767";
+    expect(validateExclusiveWorktreePath("/Users/test/.routa/workspace/ws/5d392432", {
+      cardId: longCardId,
+    })).toBe("/Users/test/.routa/workspace/ws/5d392432");
+    expect(validateExclusiveWorktreePath(`/Users/test/.routa/worktrees/${longCardId}`, {
+      cardId: longCardId,
+    })).toBe(`/Users/test/.routa/worktrees/${longCardId}`);
+    expect(validateExclusiveWorktreePath("/Users/test/.routa/worktrees/othercard", {
+      cardId: longCardId,
+    })).toBeUndefined();
+    expect(validateExclusiveWorktreePath("/Users/test/.routa/worktrees/5d392432-suffix", {
+      cardId: longCardId,
+    })).toBeUndefined();
+    expect(validateExclusiveWorktreePath("/Users/test/.routa/worktrees/card-1", {
+      cardId: "card-2",
+    })).toBeUndefined();
+  });
+});
+
+describe("process tree whitelist (ancestors + current pgid)", () => {
+  it("parses ps rows with ppid and pgid", () => {
+    const parsed = parseCleanupPsOutput([
+      "  900   800   700 01:02 /usr/bin/node server.js",
+      "  800   600   750 1-02:03:04 sh -c runner",
+      "malformed line",
+    ].join("\n"));
+    expect(parsed).toEqual([
+      { pid: 900, ppid: 800, pgid: 700, elapsedSeconds: 62, command: "/usr/bin/node server.js" },
+      { pid: 800, ppid: 600, pgid: 750, elapsedSeconds: 93784, command: "sh -c runner" },
+    ]);
+  });
+
+  it("walks the full ancestor chain up to pid 1 and finds same-pgid peers", () => {
+    const processes: CleanupProcessInfo[] = [
+      { pid: 900, ppid: 800, pgid: 700, command: "node routa-server" },
+      { pid: 800, ppid: 600, pgid: 750, command: "sh -c start" },
+      { pid: 600, ppid: 500, pgid: 750, command: "npm run dev" },
+      { pid: 500, ppid: 1, pgid: 750, command: "launchd" },
+      { pid: 650, ppid: 1, pgid: 700, command: "unrelated group peer" },
+      { pid: 700, ppid: 1, pgid: 800, command: "other group" },
+    ];
+    expect(collectAncestorPids(processes, 900)).toEqual([900, 800, 600, 500]);
+    expect(collectProcessGroupPids(processes, 900)).toEqual([900, 650]);
+    expect(collectProcessTreeWhitelistPids(processes, 900).sort((a, b) => a - b)).toEqual(
+      [500, 600, 650, 800, 900],
+    );
+  });
+
+  it("resolves whitelist from injected listing and never calls OS listing in unit tests by default", async () => {
+    const processes: CleanupProcessInfo[] = [
+      { pid: 1000, ppid: 900, pgid: 700, command: "self" },
+      { pid: 900, ppid: 1, pgid: 800, command: "parent" },
+      { pid: 1100, ppid: 1, pgid: 700, command: "peer" },
+    ];
+    expect(await resolveCurrentProcessWhitelistPids({
+      selfPid: 1000,
+      listProcesses: async () => processes,
+    })).toEqual(expect.arrayContaining([1000, 900, 1100]));
+    expect(await resolveCurrentProcessWhitelistPids({ selfPid: 1000 })).toEqual([1000]);
+  });
+});
+
+describe("unit test OS call guard", () => {
+  it("refuses default ps/lsof listing and default kill without explicit mocks", async () => {
+    await expect(listProcessesForCleanup()).rejects.toThrow(/disabled in unit test environment/);
+    const logs: string[] = [];
+    const signaled = signalProcessTree(4321, "SIGTERM", {
+      platform: "darwin",
+      selfPid: 999,
+      log: (line) => logs.push(line),
+    });
+    expect(signaled).toBe(false);
+    expect(logs.join("\n")).toMatch(/disabled in unit test environment/);
+  });
+
+  it("makes a default sweep fail closed without calling real ps/lsof/kill", async () => {
+    const pidDir = "/tmp/routa-pids/card-guard";
+    const { fs } = memoryFs({ [`${pidDir}/701.pid`]: "701" });
+    const logs: string[] = [];
+    const result = await sweepResidualCardProcesses({
+      cardId: "card-guard",
+      pidDir,
+      fs,
+      log: (line) => logs.push(line),
+    });
+    expect(result.errors.some((entry) => entry.includes("disabled in unit test environment"))).toBe(true);
+    expect(result.terminatedPids).toEqual([]);
+    expect(logs.length).toBeGreaterThan(0);
+  });
 });
 
 describe("parsePidFileContent / isProtectedServiceCommand", () => {
@@ -267,6 +364,7 @@ describe("sweepResidualCardProcesses", () => {
       events.push(`${signal}:${pid}`);
     });
     const result = await sweepResidualCardProcesses({
+      cardId: "card-1",
       worktreePath,
       mainRepoPaths: [mainRepo],
       selfPid: 508,
@@ -294,6 +392,7 @@ describe("sweepResidualCardProcesses", () => {
       { pid: 601, command: "node /repo/main/server.js", cwd: "/repo/main", elapsedSeconds: 5 },
     ]);
     const result = await sweepResidualCardProcesses({
+      cardId: "card-1",
       worktreePath: "/repo/main",
       mainRepoPaths: ["/repo/main"],
       kill,
@@ -303,6 +402,56 @@ describe("sweepResidualCardProcesses", () => {
     expect(result.worktreePath).toBeUndefined();
     expect(listProcesses).not.toHaveBeenCalled();
     expect(kill).not.toHaveBeenCalled();
+  });
+
+  it("rejects a worktree owned by another card id or without a card id", async () => {
+    const kill = vi.fn();
+    const listProcesses = vi.fn(async () => [
+      { pid: 611, command: "node server.js", cwd: "/Users/test/.routa/worktrees/card-1", elapsedSeconds: 5 },
+    ]);
+    const wrongCard = await sweepResidualCardProcesses({
+      cardId: "card-2",
+      worktreePath: "/Users/test/.routa/worktrees/card-1",
+      kill,
+      sleep: async () => undefined,
+      listProcesses,
+    });
+    const missingCard = await sweepResidualCardProcesses({
+      worktreePath: "/Users/test/.routa/worktrees/card-1",
+      kill,
+      sleep: async () => undefined,
+      listProcesses,
+    });
+    expect(wrongCard.worktreePath).toBeUndefined();
+    expect(missingCard.worktreePath).toBeUndefined();
+    expect(listProcesses).not.toHaveBeenCalled();
+    expect(kill).not.toHaveBeenCalled();
+  });
+
+  it("never signals ancestor-chain pids or current process-group peers", async () => {
+    const worktreePath = "/Users/test/.routa/worktrees/card-1";
+    const processes: CleanupProcessInfo[] = [
+      { pid: 900, ppid: 800, pgid: 700, command: "node routa-server.js", elapsedSeconds: 100 },
+      { pid: 800, ppid: 600, pgid: 750, command: `node ${worktreePath}/server.js`, cwd: worktreePath, elapsedSeconds: 10 },
+      { pid: 600, ppid: 500, pgid: 750, command: "sh -c launch", elapsedSeconds: 100 },
+      { pid: 500, ppid: 1, pgid: 750, command: "launchd", elapsedSeconds: 100 },
+      { pid: 650, ppid: 1, pgid: 700, command: `node ${worktreePath}/peer.js`, cwd: worktreePath, elapsedSeconds: 10 },
+      { pid: 901, ppid: 1, pgid: 902, command: `node ${worktreePath}/server.js`, cwd: worktreePath, elapsedSeconds: 10 },
+    ];
+    const kill = vi.fn();
+    const result = await sweepResidualCardProcesses({
+      cardId: "card-1",
+      worktreePath,
+      selfPid: 900,
+      kill,
+      sleep: async () => undefined,
+      listProcesses: async () => processes,
+    });
+    expect(result.terminatedPids).toEqual([901]);
+    expect(kill.mock.calls).toEqual([
+      [901, "SIGTERM"],
+      [901, "SIGKILL"],
+    ]);
   });
 
   it("sweeps .pid files before the worktree layer", async () => {
@@ -316,6 +465,7 @@ describe("sweepResidualCardProcesses", () => {
       { pid: 602, command: "node /tmp/worktrees/card-order/server.js", cwd: worktreePath, elapsedSeconds: 5 },
     ];
     const result = await sweepResidualCardProcesses({
+      cardId: "card-order",
       pidDir,
       worktreePath,
       selfPid: 999,
@@ -391,6 +541,7 @@ describe("sweepResidualCardProcesses", () => {
     };
     const kill = vi.fn();
     const result = await sweepResidualCardProcesses({
+      cardId: "card-race",
       worktreePath,
       selfPid: 999,
       kill,

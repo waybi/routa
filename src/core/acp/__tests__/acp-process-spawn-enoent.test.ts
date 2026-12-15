@@ -5,9 +5,10 @@
  * (ENOENT) with pid 0, so child.kill("SIGTERM") became kill(0, SIGTERM) and
  * signalled the whole process group — the next server included.
  *
- * These tests use real child processes. ChildProcess.prototype.kill is wrapped
- * so a signal aimed at a child without a pid is recorded instead of sent:
- * without that guard a regression would kill the test runner itself.
+ * These tests use real child processes. `process.kill` is explicitly spied on
+ * so process-group signals (`kill(-pid)`) are recorded before being forwarded
+ * to the real syscall: without an explicit mock and the pid<=0 guard a
+ * regression could signal the whole test runner group.
  */
 import { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -23,10 +24,10 @@ const missingCommand = () => `routa-missing-cmd-${randomUUID().slice(0, 8)}`;
 
 let uncaught: unknown[] = [];
 let unhandled: unknown[] = [];
-let killCalls: Array<{ pid: number | undefined; signal: unknown }> = [];
+let killCalls: Array<{ pid: number; signal: unknown }> = [];
 const onUncaught = (error: unknown) => uncaught.push(error);
 const onUnhandled = (reason: unknown) => unhandled.push(reason);
-const realKill = ChildProcess.prototype.kill;
+const realProcessKill = process.kill.bind(process);
 
 function makeProcess(command: string, args: string[] = []) {
   return new AcpProcess({ command, args, cwd: tmpdir(), displayName: "SpawnProbe" }, () => {});
@@ -51,10 +52,13 @@ beforeEach(() => {
   killCalls = [];
   process.on("uncaughtException", onUncaught);
   process.on("unhandledRejection", onUnhandled);
-  vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (this: ChildProcess, signal?: NodeJS.Signals | number) {
-    killCalls.push({ pid: this.pid, signal });
-    if (!this.pid) return false; // would be kill(0, signal): the whole process group
-    return realKill.call(this, signal);
+  vi.spyOn(process, "kill").mockImplementation((pid: number | string, signal?: string | number) => {
+    const numericPid = typeof pid === "number" ? pid : Number(pid);
+    killCalls.push({ pid: numericPid, signal });
+    if (!Number.isInteger(numericPid) || numericPid === 0 || Math.abs(numericPid) === process.pid) {
+      throw Object.assign(new Error("unsafe pid guard"), { code: "EPERM" });
+    }
+    return realProcessKill(numericPid, signal as NodeJS.Signals | number | undefined);
   });
 });
 
@@ -114,12 +118,12 @@ describe("AcpProcess start failures do not escape (C1)", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     proc.kill();
     await waitForExit(child);
+    expect(killCalls[0]).toEqual({ pid: -(child.pid as number), signal: "SIGTERM" });
+    expect(child.signalCode).toBe("SIGTERM");
     await vi.advanceTimersByTimeAsync(5_000);
     vi.useRealTimers();
     await settle();
 
-    expect(killCalls).toEqual([{ pid: child.pid, signal: "SIGTERM" }]);
-    expect(child.signalCode).toBe("SIGTERM");
     expect(uncaught).toHaveLength(0);
     expect(unhandled).toHaveLength(0);
   });
@@ -132,9 +136,13 @@ describe("old shapes unchanged (F2 ① ②)", () => {
     expect(proc.pid).toBeGreaterThan(0);
     expect(proc.alive).toBe(true);
     const child = childOf(proc);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     proc.kill();
     await waitForExit(child);
-    expect(killCalls).toEqual([{ pid: child.pid, signal: "SIGTERM" }]);
+    expect(killCalls[0]).toEqual({ pid: -(child.pid as number), signal: "SIGTERM" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    vi.useRealTimers();
+    await settle();
   });
 
   it("a live process that ignores SIGTERM gets SIGKILL after 5 seconds", async () => {
@@ -146,11 +154,13 @@ describe("old shapes unchanged (F2 ① ②)", () => {
     proc.kill();
     await vi.advanceTimersByTimeAsync(4_999);
     expect(killCalls.map((call) => call.signal)).toEqual(["SIGTERM"]);
+    expect(killCalls[0]?.pid).toBe(-(child.pid as number));
     await vi.advanceTimersByTimeAsync(1);
     vi.useRealTimers();
     await waitForExit(child);
 
     expect(killCalls.map((call) => call.signal)).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(killCalls[1]?.pid).toBe(-(child.pid as number));
     expect(child.signalCode).toBe("SIGKILL");
     expect(uncaught).toHaveLength(0);
     expect(unhandled).toHaveLength(0);

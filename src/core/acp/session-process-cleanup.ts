@@ -20,18 +20,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { listProcessesViaPs } from "./acp-orphan-reaper";
+import { parsePsEtime } from "./acp-orphan-reaper";
 
 export const DEFAULT_PROCESS_KILL_GRACE_MS = 5_000;
 export const DEFAULT_PID_DIR_ROOT = "/tmp/routa-pids";
 export const PROTECTED_SERVICE_PORTS = [4310, 3000] as const;
 export const SESSION_CLEANUP_LOG_PREFIX = "[SessionProcessCleanup]";
+export const TEST_OS_CALL_BLOCKED_MESSAGE =
+  "real OS process calls (ps/lsof/kill) are disabled in unit test environment; inject an explicit mock";
 
 export type ProcessSignalName = "SIGTERM" | "SIGKILL";
 
 export interface CleanupProcessInfo {
   pid: number;
   ppid?: number;
+  pgid?: number;
   elapsedSeconds?: number;
   command: string;
   /** Working directory when the process listing can provide it. */
@@ -46,7 +49,20 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+export function isUnitTestRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.VITEST) || env.NODE_ENV === "test";
+}
+
+/** A unit test may only reach process.kill after explicitly mocking it (vi.spyOn). */
+function isProcessKillExplicitlyMocked(): boolean {
+  const kill = process.kill as unknown as { _isMockFunction?: boolean; mock?: unknown };
+  return Boolean(kill?._isMockFunction || kill?.mock);
+}
+
 function defaultKill(pid: number, signal: ProcessSignalName): void {
+  if (isUnitTestRuntime() && !isProcessKillExplicitlyMocked()) {
+    throw new Error(TEST_OS_CALL_BLOCKED_MESSAGE);
+  }
   process.kill(pid, signal);
 }
 
@@ -169,10 +185,26 @@ export function buildSessionProcessEnv(params: {
   return env;
 }
 
+/**
+ * Strong ownership check: the leaf worktree directory must be the card id
+ * itself or the 8-char short id used by `buildKanbanWorktreeNaming`.
+ */
+function worktreePathBelongsToCard(resolvedPath: string, cardId: string): boolean {
+  const normalizedCardId = cardId.trim();
+  if (!normalizedCardId) return false;
+  const shortCardId = normalizedCardId.slice(0, 8);
+  const identifiers = new Set<string>([normalizedCardId]);
+  if (shortCardId.length >= 4) identifiers.add(shortCardId);
+  const leaf = path.basename(resolvedPath);
+  if (identifiers.has(leaf)) return true;
+  if (leaf.startsWith("issue-") && identifiers.has(leaf.slice("issue-".length))) return true;
+  return false;
+}
+
 /** Returns the absolute path of an exclusive card worktree, or undefined for rejected paths. */
 export function validateExclusiveWorktreePath(
   worktreePath: string | undefined,
-  options?: { mainRepoPaths?: string[] },
+  options?: { mainRepoPaths?: string[]; cardId?: string },
 ): string | undefined {
   const raw = worktreePath?.trim();
   if (!raw || !path.isAbsolute(raw)) return undefined;
@@ -183,6 +215,9 @@ export function validateExclusiveWorktreePath(
     if (!mainRaw || !path.isAbsolute(mainRaw)) continue;
     const mainPath = path.resolve(mainRaw);
     if (resolved === mainPath || resolved.startsWith(`${mainPath}${path.sep}`)) return undefined;
+  }
+  if (options?.cardId !== undefined && !worktreePathBelongsToCard(resolved, options.cardId)) {
+    return undefined;
   }
   const segments = resolved.split(path.sep).filter(Boolean);
   if (segments.length < 3) return undefined;
@@ -319,12 +354,117 @@ function readCwdMapViaLsof(): Promise<Map<number, string>> {
   });
 }
 
+/** Parses `ps -o pid=,ppid=,pgid=,etime=,command=` output. */
+export function parseCleanupPsOutput(stdout: string): CleanupProcessInfo[] {
+  const processes: CleanupProcessInfo[] = [];
+  for (const line of stdout.split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+    if (!match) continue;
+    const elapsedSeconds = parsePsEtime(match[4]);
+    if (elapsedSeconds === undefined) continue;
+    processes.push({
+      pid: Number(match[1]),
+      ppid: Number(match[2]),
+      pgid: Number(match[3]),
+      elapsedSeconds,
+      command: match[5].trimEnd(),
+    });
+  }
+  return processes;
+}
+
+function listCleanupProcessesViaPs(): Promise<CleanupProcessInfo[]> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "ps",
+      ["-A", "-ww", "-o", "pid=,ppid=,pgid=,etime=,command="],
+      { maxBuffer: 32 * 1024 * 1024 },
+      (error, stdout) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve(parseCleanupPsOutput(String(stdout)));
+      },
+    );
+  });
+}
+
 /** Default process listing: ps command line plus best-effort lsof cwd map. */
 export async function listProcessesForCleanup(): Promise<CleanupProcessInfo[]> {
-  const processes = await listProcessesViaPs();
+  if (isUnitTestRuntime()) {
+    throw new Error(TEST_OS_CALL_BLOCKED_MESSAGE);
+  }
+  const processes = await listCleanupProcessesViaPs();
   const cwds = await readCwdMapViaLsof().catch(() => new Map<number, string>());
   if (cwds.size === 0) return processes;
   return processes.map((proc) => ({ ...proc, cwd: cwds.get(proc.pid) }));
+}
+
+/** Full ancestor chain process.pid -> ppid -> ... -> 1. */
+export function collectAncestorPids(
+  processes: readonly CleanupProcessInfo[],
+  selfPid: number,
+  selfPpid?: number,
+): number[] {
+  const byPid = new Map(processes.map((proc) => [proc.pid, proc]));
+  const ancestors: number[] = [];
+  const seen = new Set<number>();
+  let current = selfPid;
+  while (Number.isInteger(current) && current > 1 && !seen.has(current)) {
+    seen.add(current);
+    ancestors.push(current);
+    const parent = byPid.get(current)?.ppid
+      ?? (current === selfPid ? (selfPpid ?? (selfPid === process.pid ? process.ppid : undefined)) : undefined);
+    if (!parent || parent === current) break;
+    current = parent;
+  }
+  if (Number.isInteger(current) && current > 1 && !seen.has(current)) ancestors.push(current);
+  return ancestors;
+}
+
+/** Every process in the current process's process group (same pgid). */
+export function collectProcessGroupPids(
+  processes: readonly CleanupProcessInfo[],
+  selfPid: number,
+  selfPgid?: number,
+): number[] {
+  const pgid = processes.find((proc) => proc.pid === selfPid)?.pgid ?? selfPgid;
+  if (typeof pgid !== "number" || !Number.isInteger(pgid) || pgid <= 0) return [];
+  return processes.filter((proc) => proc.pgid === pgid).map((proc) => proc.pid);
+}
+
+/** Whitelist of pids that must never be signalled by a sweep. */
+export function collectProcessTreeWhitelistPids(
+  processes: readonly CleanupProcessInfo[],
+  selfPid: number,
+  selfPpid?: number,
+): number[] {
+  const whitelist = new Set<number>([selfPid]);
+  for (const pid of collectAncestorPids(processes, selfPid, selfPpid)) whitelist.add(pid);
+  for (const pid of collectProcessGroupPids(processes, selfPid)) whitelist.add(pid);
+  return [...whitelist];
+}
+
+/**
+ * Resolves ancestor-chain and current-pgid pids for callers such as the
+ * orchestrator singleton. In unit tests without an injected lister it returns
+ * only the current pid and never touches OS ps/lsof.
+ */
+export async function resolveCurrentProcessWhitelistPids(options?: {
+  selfPid?: number;
+  listProcesses?: () => Promise<CleanupProcessInfo[]>;
+}): Promise<number[]> {
+  const selfPid = options?.selfPid ?? process.pid;
+  if (!options?.listProcesses && isUnitTestRuntime()) return [selfPid];
+  const listProcesses = options?.listProcesses ?? listProcessesForCleanup;
+  try {
+    const processes = await listProcesses();
+    return collectProcessTreeWhitelistPids(processes, selfPid);
+  } catch (error) {
+    console.warn(`${SESSION_CLEANUP_LOG_PREFIX} process whitelist lookup failed: ${errorMessage(error)}`);
+    return [selfPid];
+  }
 }
 
 export interface SweepResidualCardProcessesParams {
@@ -390,7 +530,9 @@ export async function sweepResidualCardProcesses(
     errors: [],
   };
   const handledPids = new Set<number>();
-  const isProtected = (pid: number): boolean => pid <= 1 || pid === selfPid || protectedPids.includes(pid);
+  const runtimeProtectedPids = new Set<number>();
+  const isProtected = (pid: number): boolean =>
+    pid <= 1 || pid === selfPid || protectedPids.includes(pid) || runtimeProtectedPids.has(pid);
   const skip = (pid: number) => {
     if (!result.skippedPids.includes(pid)) result.skippedPids.push(pid);
   };
@@ -411,7 +553,11 @@ export async function sweepResidualCardProcesses(
   const listProcesses = params.listProcesses ?? listProcessesForCleanup;
   const loadProcessList = async (): Promise<CleanupProcessInfo[] | undefined> => {
     try {
-      return await listProcesses();
+      const processes = await listProcesses();
+      for (const pid of collectProcessTreeWhitelistPids(processes, selfPid)) {
+        runtimeProtectedPids.add(pid);
+      }
+      return processes;
     } catch (error) {
       recordError("failed to list processes", error);
       return undefined;
@@ -487,7 +633,9 @@ export async function sweepResidualCardProcesses(
               }
               if (isProtected(parsed.pid)
                 || isProtectedServiceCommand(live.command)
-                || mainRepoPaths.some((mainPath) => commandReferencesPath(live.command, mainPath))) {
+                || mainRepoPaths.some((mainPath) =>
+                  commandReferencesPath(live.command, mainPath)
+                  || Boolean(live.cwd && isPathWithin(live.cwd, mainPath)))) {
                 skip(parsed.pid);
                 safeUnlink(file);
                 continue;
@@ -513,9 +661,13 @@ export async function sweepResidualCardProcesses(
     }
   }
 
-  // Layer 2: processes whose cwd/command points at the validated exclusive worktree.
-  if (params.worktreePath) {
-    const resolvedWorktree = validateExclusiveWorktreePath(params.worktreePath, { mainRepoPaths });
+  // Layer 2: processes whose cwd/command points at the validated exclusive worktree
+  // that must be owned by the target card id.
+  if (params.worktreePath && params.cardId?.trim()) {
+    const resolvedWorktree = validateExclusiveWorktreePath(params.worktreePath, {
+      mainRepoPaths,
+      cardId: params.cardId,
+    });
     if (resolvedWorktree) {
       result.worktreePath = resolvedWorktree;
       try {
