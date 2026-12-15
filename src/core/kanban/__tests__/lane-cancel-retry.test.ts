@@ -173,7 +173,9 @@ describe("C2①/AC3: a cancelled turn (not by the user) is re-run after a backof
     await flush();
     expect(h.createSession.mock.calls.length).toBe(before + 1);
     expect(h.createSession.mock.calls.at(-1)?.[0]).toMatchObject({ stepIndex, step: expect.objectContaining({ specialistId: STEPS[lane][stepIndex] }) });
-    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    // Stay inside the single-step wall-clock limit (Dev 60m / Review 45m):
+    // the rerun must still be running and no extra session may start.
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
     await flush();
     expect(h.createSession.mock.calls.length).toBe(before + 1);
 

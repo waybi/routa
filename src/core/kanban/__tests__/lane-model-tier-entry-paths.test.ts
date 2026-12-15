@@ -379,7 +379,10 @@ describe("lane agent model: global tier setting on every start path", () => {
     }));
     expect(response.status).toBe(200);
     await vi.waitFor(() => expect(startedModels()).toEqual([GLOBAL.fast]));
-    expect(processManager.createSession.mock.calls[0][6]).toEqual({ DSH_ACP_MODEL: GLOBAL.fast });
+    expect(processManager.createSession.mock.calls[0][6]).toEqual({
+      DSH_ACP_MODEL: GLOBAL.fast,
+      ROUTA_SESSION_ID: processManager.createSession.mock.calls[0][0],
+    });
   });
 
   it("POST /api/acp session/new keeps an explicit model over the global setting", async () => {
@@ -395,7 +398,10 @@ describe("lane agent model: global tier setting on every start path", () => {
       }),
     }));
     await vi.waitFor(() => expect(startedModels()).toEqual(["gpt-6.1-sol"]));
-    expect(processManager.createSession.mock.calls[0][6]).toEqual({ DSH_ACP_MODEL: "gpt-6.1-sol" });
+    expect(processManager.createSession.mock.calls[0][6]).toEqual({
+      DSH_ACP_MODEL: "gpt-6.1-sol",
+      ROUTA_SESSION_ID: processManager.createSession.mock.calls[0][0],
+    });
   });
 
   describe("reasoning effort (agent process with config options)", () => {

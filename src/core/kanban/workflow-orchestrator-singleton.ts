@@ -39,7 +39,7 @@ import {
 } from "./board-session-supervision";
 import { getKanbanAutoProvider } from "./board-auto-provider";
 import { getLatestLaneSessionForColumn, getTaskLaneSession, upsertTaskLaneSession } from "./task-lane-history";
-import { resolveGitHeadSha } from "./rework-delta";
+import { resolveGitHeadShaSync } from "./rework-delta";
 import {
   resolveCurrentProcessWhitelistPids,
   sweepResidualCardProcesses,
@@ -484,6 +484,12 @@ async function startKanbanTaskSession(
     }
   }
 
+  const reviewColumn = board?.columns.find((column) => column.id === nextTask.columnId);
+  const isReviewColumn = reviewColumn?.stage === "review" || (!reviewColumn && nextTask.columnId === "review");
+  // Capture the baseline before the session starts: an await after the agent
+  // is spawned would race with its first completion event.
+  const reviewedHeadSha = isReviewColumn ? resolveGitHeadShaSync(worktreeCwd) : undefined;
+
   const { getInternalApiOrigin, triggerAssignedTaskAgent } = await import("./agent-trigger");
   const triggerResult = await triggerAssignedTaskAgent({
     origin: getInternalApiOrigin(),
@@ -519,8 +525,6 @@ async function startKanbanTaskSession(
       nextTask.sessionIds.push(triggerResult.sessionId);
     }
     const currentColumn = board?.columns.find((column) => column.id === nextTask.columnId);
-    const isReviewColumn = currentColumn?.stage === "review" || (!currentColumn && nextTask.columnId === "review");
-    const reviewedHeadSha = isReviewColumn ? await resolveGitHeadSha(worktreeCwd) : undefined;
     upsertTaskLaneSession(nextTask, {
       sessionId: triggerResult.sessionId,
       worktreeId: nextTask.worktreeId,
@@ -807,11 +811,13 @@ export function startWorkflowOrchestrator(system: RoutaSystem): void {
       });
       const whitelistPids = await resolveCurrentProcessWhitelistPids();
       const { getAcpProcessManager } = await import("../acp/processer");
+      const manager = getAcpProcessManager();
+      const trackedPids = typeof manager.getTrackedPids === "function" ? [...manager.getTrackedPids()] : [];
       await sweepResidualCardProcesses({
         cardId: resolvedTask?.id ?? cardId,
         sessionId,
         worktreePath: laneSession?.cwd,
-        protectedPids: [process.pid, ...whitelistPids, ...getAcpProcessManager().getTrackedPids()],
+        protectedPids: [process.pid, ...whitelistPids, ...trackedPids],
         mainRepoPaths,
       });
     } catch (error) {

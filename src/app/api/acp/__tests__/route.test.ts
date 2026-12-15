@@ -458,7 +458,7 @@ describe("/api/acp POST", () => {
       "codex-acp",
       undefined,
       undefined,
-      undefined,
+      { ROUTA_SESSION_ID: expect.any(String) },
       "default",
       undefined,
       undefined,
@@ -508,7 +508,10 @@ describe("/api/acp POST", () => {
 
     await vi.waitFor(() => expect(httpSessionStore.updateSessionAcpStatus).toHaveBeenCalledWith(expect.any(String), "ready"));
     // Slot 6 is the extra env handed to the spawned agent process: pi-acp reads it.
-    expect(acpProcessManager.createSession.mock.calls[0][6]).toEqual({ PI_ACP_MODEL: "opencode-go/glm-5.3" });
+    expect(acpProcessManager.createSession.mock.calls[0][6]).toEqual({
+      PI_ACP_MODEL: "opencode-go/glm-5.3",
+      ROUTA_SESSION_ID: acpProcessManager.createSession.mock.calls[0][0],
+    });
     expect(acpProcessManager.setConfigOption).not.toHaveBeenCalled();
     await expect(response.json()).resolves.toMatchObject({
       jsonrpc: "2.0",
@@ -543,7 +546,10 @@ describe("/api/acp POST", () => {
     );
 
     await vi.waitFor(() => expect(httpSessionStore.updateSessionAcpStatus).toHaveBeenCalledWith(expect.any(String), "ready"));
-    expect(acpProcessManager.createSession.mock.calls[0][6]).toEqual({ DSH_ACP_MODEL: "claude-opus-4-6" });
+    expect(acpProcessManager.createSession.mock.calls[0][6]).toEqual({
+      DSH_ACP_MODEL: "claude-opus-4-6",
+      ROUTA_SESSION_ID: acpProcessManager.createSession.mock.calls[0][0],
+    });
     expect(acpProcessManager.createSession.mock.calls[0][5]).toBeUndefined();
     expect(acpProcessManager.setConfigOption.mock.calls.map((call) => call[1])).toEqual(["model", "reasoning_effort"]);
     expect(acpProcessManager.setConfigOption.mock.calls[0][2]).toBe(mv("claude-opus-4-6"));
@@ -578,9 +584,12 @@ describe("/api/acp POST", () => {
     }));
     await vi.waitFor(() => expect(httpSessionStore.updateSessionAcpStatus).toHaveBeenCalledWith(expect.any(String), "ready"));
     if (group) expect(getProviderConfigOptions).not.toHaveBeenCalled();
-    expect(acpProcessManager.createSession.mock.calls[0][6]).toEqual(group && group !== "local-7357"
-      ? { DSH_ACP_PROVIDER: group, DSH_ACP_MODEL: model }
-      : { DSH_ACP_MODEL: model });
+    expect(acpProcessManager.createSession.mock.calls[0][6]).toEqual({
+      ...(group && group !== "local-7357"
+        ? { DSH_ACP_PROVIDER: group, DSH_ACP_MODEL: model }
+        : { DSH_ACP_MODEL: model }),
+      ROUTA_SESSION_ID: acpProcessManager.createSession.mock.calls[0][0],
+    });
   });
 
   it.each(["resolved", "unresolved", "failed"])("probes cold dsh config once (%s)", async (result) => {
@@ -603,9 +612,12 @@ describe("/api/acp POST", () => {
     }));
     await vi.waitFor(() => expect(httpSessionStore.updateSessionAcpStatus).toHaveBeenCalledWith(expect.any(String), "ready"));
     expect(getProviderConfigOptions).toHaveBeenCalledExactlyOnceWith("dsh");
-    expect(acpProcessManager.createSession.mock.calls[0][6]).toEqual(result === "resolved"
-      ? { DSH_ACP_PROVIDER: "opencode-go", DSH_ACP_MODEL: model }
-      : { DSH_ACP_MODEL: model });
+    expect(acpProcessManager.createSession.mock.calls[0][6]).toEqual({
+      ...(result === "resolved"
+        ? { DSH_ACP_PROVIDER: "opencode-go", DSH_ACP_MODEL: model }
+        : { DSH_ACP_MODEL: model }),
+      ROUTA_SESSION_ID: acpProcessManager.createSession.mock.calls[0][0],
+    });
   });
 
   it("persists the model the agent actually runs when none was requested", async () => {

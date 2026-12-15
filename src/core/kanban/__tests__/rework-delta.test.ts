@@ -20,6 +20,7 @@ import {
   findPreviousReviewBaseline,
   isGlobalFoundationPath,
   resolveGitHeadSha,
+  resolveGitHeadShaSync,
   resolveReworkDeltaForTaskPrompt,
   type GitQueryRunner,
 } from "../rework-delta";
@@ -218,6 +219,8 @@ describe("computeReworkDelta", () => {
     const headSha = git(dir, "rev-parse", "HEAD");
 
     expect(await resolveGitHeadSha(dir)).toBe(headSha);
+    expect(resolveGitHeadShaSync(dir)).toBe(headSha);
+    expect(resolveGitHeadShaSync(path.join(dir, "missing-dir"), { log: () => undefined })).toBeUndefined();
     const delta = await computeReworkDelta({
       cwd: dir,
       baseSha,

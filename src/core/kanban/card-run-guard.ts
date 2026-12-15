@@ -210,27 +210,17 @@ export function resolveStepWallClockLimitMinutes(
 function resolveCurrentStepStart(
   windowSessions: TaskLaneSession[],
   columnId: string | undefined,
-  activeAutomationStartedAt: Date | undefined,
 ): { ms?: number; iso?: string } {
-  let picked: string | undefined;
   for (let index = windowSessions.length - 1; index >= 0; index -= 1) {
     const entry = windowSessions[index];
+    // Only the in-progress lane session measures the current step; finished
+    // sessions from earlier attempts or steps must not consume the new step's budget.
+    if (entry.status !== "running") continue;
     if (columnId && entry.columnId !== columnId) continue;
-    if (Number.isFinite(Date.parse(entry.startedAt))) {
-      picked = entry.startedAt;
-      break;
-    }
+    const ms = Date.parse(entry.startedAt);
+    if (Number.isFinite(ms)) return { ms, iso: entry.startedAt };
   }
-  if (!picked) {
-    const last = windowSessions[windowSessions.length - 1];
-    if (last && Number.isFinite(Date.parse(last.startedAt))) picked = last.startedAt;
-  }
-  if (!picked && activeAutomationStartedAt && Number.isFinite(activeAutomationStartedAt.getTime())) {
-    picked = activeAutomationStartedAt.toISOString();
-  }
-  if (!picked) return {};
-  const ms = Date.parse(picked);
-  return Number.isFinite(ms) ? { ms, iso: picked } : {};
+  return {};
 }
 
 export function evaluateCardWallClockBudget(params: {
@@ -290,7 +280,7 @@ export function evaluateCardWallClockBudget(params: {
 
   const elapsedMs = Math.max(0, now - earliestMs);
   const elapsedMinutes = Math.floor(elapsedMs / 60_000);
-  const stepStart = resolveCurrentStepStart(windowSessions, task?.columnId, activeAutomationStartedAt);
+  const stepStart = resolveCurrentStepStart(windowSessions, task?.columnId);
   const stepElapsedMs = stepStart.ms !== undefined ? Math.max(0, now - stepStart.ms) : 0;
   const stepElapsedMinutes = Math.floor(stepElapsedMs / 60_000);
   const cardLimitMs = limitMinutes * 60_000;

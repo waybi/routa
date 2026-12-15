@@ -432,10 +432,10 @@ describe("card-run-guard double-layer wall-clock budget", () => {
       columnId: params.columnId,
       labels: params.labels,
     });
-    task.laneSessions = params.sessions.map(([sessionId, columnId, minutesAgo]) => ({
+    task.laneSessions = params.sessions.map(([sessionId, columnId, minutesAgo], index) => ({
       sessionId,
       columnId,
-      status: "completed",
+      status: index === params.sessions.length - 1 && columnId === params.columnId ? "running" : "completed",
       startedAt: new Date(NOW - minutesAgo * MINUTE_MS).toISOString(),
     }));
     return task;

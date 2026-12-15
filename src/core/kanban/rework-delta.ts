@@ -12,7 +12,7 @@
  * card flow.
  */
 
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 
 import type { KanbanColumn } from "../models/kanban";
 import type { Task, TaskLaneSession } from "../models/task";
@@ -158,6 +158,39 @@ export async function resolveGitHeadSha(
   try {
     const stdout = await runner(["rev-parse", "HEAD"], { cwd: dir, timeoutMs });
     const sha = firstLine(stdout);
+    return sha.length > 0 ? sha : undefined;
+  } catch (error) {
+    log(`${REWORK_DELTA_LOG_PREFIX} failed to read HEAD in ${dir}: ${errorMessage(error)}`);
+    return undefined;
+  }
+}
+
+/**
+ * Synchronous HEAD lookup for the session-start path: it runs before the
+ * agent is spawned so an immediate completion event cannot race a baseline
+ * write that is still awaiting git. Read-only, argument array, time-boxed,
+ * fail safe.
+ */
+export function resolveGitHeadShaSync(
+  cwd: string | undefined,
+  options?: { timeoutMs?: number; log?: (line: string) => void },
+): string | undefined {
+  const dir = cwd?.trim();
+  if (!dir) return undefined;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_REWORK_GIT_TIMEOUT_MS;
+  const log = options?.log ?? ((line: string) => console.warn(line));
+  try {
+    const result = spawnSync("git", ["rev-parse", "HEAD"], {
+      cwd: dir,
+      timeout: timeoutMs,
+      maxBuffer: 1024 * 1024,
+      encoding: "utf8",
+    });
+    if (result.error || result.status !== 0) {
+      log(`${REWORK_DELTA_LOG_PREFIX} failed to read HEAD in ${dir}: ${result.error?.message ?? result.stderr ?? `exit ${result.status}`}`);
+      return undefined;
+    }
+    const sha = firstLine(result.stdout ?? "");
     return sha.length > 0 ? sha : undefined;
   } catch (error) {
     log(`${REWORK_DELTA_LOG_PREFIX} failed to read HEAD in ${dir}: ${errorMessage(error)}`);
