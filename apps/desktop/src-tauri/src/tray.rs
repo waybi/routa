@@ -234,16 +234,17 @@ pub fn setup_tray(app: &AppHandle, repos: &[GitHubRepo]) -> tauri::Result<()> {
         // macOS tray icons work best with a dedicated monochrome template asset.
         // Using the full-color application icon here makes the menu-bar glyph
         // hard to read and can disappear entirely when marked as a template.
+        builder = if use_template_icon_for_tray() {
+            builder.icon_templated(MACOS_TRAY_TEMPLATE_ICON)
+        } else {
+            builder.icon(MACOS_TRAY_TEMPLATE_ICON)
+        };
+
         builder = builder
-            .icon(MACOS_TRAY_TEMPLATE_ICON)
             .show_menu_on_left_click(false)
             .on_tray_icon_event(|tray, event| {
                 handle_tray_icon_event(tray.app_handle(), &event);
             });
-
-        if use_template_icon_for_tray() {
-            builder = builder.icon_as_template(true);
-        }
     }
 
     #[cfg(not(target_os = "macos"))]
