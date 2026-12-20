@@ -804,6 +804,71 @@ export class SqliteAcpSessionStore implements AcpSessionStore {
     return rows.map(this.toModel);
   }
 
+  /**
+   * List recent session metadata without loading messageHistory payloads.
+   * Used by startup hydration to avoid materializing every historical session.
+   */
+  async listMetadata(limit?: number): Promise<Array<{
+    id: string;
+    name?: string;
+    cwd: string;
+    branch?: string;
+    workspaceId: string;
+    routaAgentId?: string;
+    provider?: string;
+    role?: string;
+    modeId?: string;
+    model?: string;
+    reasoningEffort?: string;
+    parentSessionId?: string;
+    specialistId?: string;
+    executionMode?: "embedded" | "runner";
+    ownerInstanceId?: string;
+    leaseExpiresAt?: string;
+    createdAt: Date | null;
+  }>> {
+    const base = this.db
+      .select({
+        id: sqliteSchema.acpSessions.id,
+        name: sqliteSchema.acpSessions.name,
+        cwd: sqliteSchema.acpSessions.cwd,
+        branch: sqliteSchema.acpSessions.branch,
+        workspaceId: sqliteSchema.acpSessions.workspaceId,
+        routaAgentId: sqliteSchema.acpSessions.routaAgentId,
+        provider: sqliteSchema.acpSessions.provider,
+        role: sqliteSchema.acpSessions.role,
+        modeId: sqliteSchema.acpSessions.modeId,
+        model: sqliteSchema.acpSessions.model,
+        reasoningEffort: sqliteSchema.acpSessions.reasoningEffort,
+        parentSessionId: sqliteSchema.acpSessions.parentSessionId,
+        specialistId: sqliteSchema.acpSessions.specialistId,
+        executionMode: sqliteSchema.acpSessions.executionMode,
+        ownerInstanceId: sqliteSchema.acpSessions.ownerInstanceId,
+        leaseExpiresAt: sqliteSchema.acpSessions.leaseExpiresAt,
+        createdAt: sqliteSchema.acpSessions.createdAt,
+      })
+      .from(sqliteSchema.acpSessions)
+      .orderBy(desc(sqliteSchema.acpSessions.createdAt));
+    const rows = limit && limit > 0 ? await base.limit(limit) : await base;
+    return rows.map((row) => ({
+      ...row,
+      name: row.name ?? undefined,
+      branch: row.branch ?? undefined,
+      routaAgentId: row.routaAgentId ?? undefined,
+      provider: row.provider ?? undefined,
+      role: row.role ?? undefined,
+      modeId: row.modeId ?? undefined,
+      model: row.model ?? undefined,
+      reasoningEffort: row.reasoningEffort ?? undefined,
+      parentSessionId: row.parentSessionId ?? undefined,
+      specialistId: row.specialistId ?? undefined,
+      executionMode: (row.executionMode ?? undefined) as "embedded" | "runner" | undefined,
+      ownerInstanceId: row.ownerInstanceId ?? undefined,
+      leaseExpiresAt: row.leaseExpiresAt ? new Date(row.leaseExpiresAt).toISOString() : undefined,
+      createdAt: row.createdAt ?? null,
+    }));
+  }
+
   async delete(sessionId: string): Promise<void> {
     await this.db
       .delete(sqliteSchema.acpSessions)

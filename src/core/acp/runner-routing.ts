@@ -11,7 +11,13 @@ export function isForwardedAcpRequest(request: NextRequest): boolean {
 export async function getSessionRoutingRecord(sessionId: string) {
   const store = getHttpSessionStore();
   await store.hydrateFromDb();
-  return store.getSession(sessionId);
+  const inMemory = store.getSession(sessionId);
+  if (inMemory) return inMemory;
+  // Lazy-load sessions that were not included in the bounded startup hydrate.
+  if (typeof store.getSessionOrLoad === "function") {
+    return store.getSessionOrLoad(sessionId);
+  }
+  return undefined;
 }
 
 export async function proxyRunnerOwnedSessionRequest(

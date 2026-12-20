@@ -175,7 +175,9 @@ export async function renameSessionInDb(sessionId: string, name: string): Promis
   // The metadata will be updated on next save() call.
 }
 
-export async function hydrateSessionsFromDb(): Promise<Array<{
+export const DEFAULT_HYDRATE_SESSION_LIMIT = 100;
+
+export async function hydrateSessionsFromDb(options?: { limit?: number }): Promise<Array<{
   id: string;
   name?: string;
   cwd: string;
@@ -197,14 +199,18 @@ export async function hydrateSessionsFromDb(): Promise<Array<{
   const driver = getDatabaseDriver();
   if (driver === "memory") return [];
 
+  const limit = options?.limit && options.limit > 0
+    ? options.limit
+    : DEFAULT_HYDRATE_SESSION_LIMIT;
+
   try {
     if (driver === "postgres") {
       const db = getPostgresDatabase();
-      return await new PgAcpSessionStore(db).list();
+      return await new PgAcpSessionStore(db).listMetadata(limit);
     } else {
       const { getSqliteDatabase } = await loadSqliteDatabaseModule();
       const db = getSqliteDatabase();
-      return await new SqliteAcpSessionStore(db).list();
+      return await new SqliteAcpSessionStore(db).listMetadata(limit);
     }
   } catch (err) {
     console.error(`[SessionDB] Failed to load sessions from ${driver}:`, err);

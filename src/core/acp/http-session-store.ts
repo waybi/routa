@@ -15,7 +15,7 @@
 import { randomUUID } from "node:crypto";
 import { getProviderAdapter } from "./provider-adapter";
 import { TraceRecorder } from "./provider-adapter/trace-recorder";
-import { appendSessionNotificationEvent, hydrateSessionsFromDb } from "./session-db-persister";
+import { appendSessionNotificationEvent, hydrateSessionsFromDb, loadSessionFromDb } from "./session-db-persister";
 import { AgentEventBridge, makeStartedEvent } from "./agent-event-bridge";
 import type { WorkspaceAgentEvent } from "./agent-event-bridge";
 import type { NormalizedSessionUpdate } from "./provider-adapter/types";
@@ -170,6 +170,72 @@ function ensureNotificationEventId(
   return notification;
 }
 
+function estimateNotificationBytes(notification: SessionUpdateNotification): number {
+  try {
+    return Buffer.byteLength(JSON.stringify(notification), "utf8");
+  } catch {
+    return 0;
+  }
+}
+
+/** Keep at most maxBytes from the tail of a UTF-8 string without splitting code points. */
+function truncateUtf8Tail(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= maxBytes) return text;
+  return bytes
+    .subarray(bytes.length - maxBytes)
+    .toString("utf8")
+    .replace(/^\uFFFD+/, "");
+}
+
+function readPositiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+
+type PersistedSessionRow = NonNullable<Awaited<ReturnType<typeof loadSessionFromDb>>>;
+
+function toRoutaSessionRecord(s: PersistedSessionRow | {
+  id: string;
+  name?: string;
+  cwd: string;
+  branch?: string;
+  workspaceId: string;
+  routaAgentId?: string;
+  provider?: string;
+  role?: string;
+  modeId?: string;
+  model?: string;
+  reasoningEffort?: string;
+  parentSessionId?: string;
+  executionMode?: "embedded" | "runner";
+  ownerInstanceId?: string;
+  leaseExpiresAt?: string;
+  createdAt: Date | null;
+}): RoutaSessionRecord {
+  return {
+    sessionId: s.id,
+    name: s.name,
+    cwd: s.cwd,
+    branch: s.branch,
+    workspaceId: s.workspaceId,
+    routaAgentId: s.routaAgentId,
+    provider: s.provider,
+    role: s.role,
+    modeId: s.modeId,
+    model: s.model,
+    reasoningEffort: s.reasoningEffort,
+    parentSessionId: s.parentSessionId,
+    executionMode: s.executionMode,
+    ownerInstanceId: s.ownerInstanceId,
+    leaseExpiresAt: s.leaseExpiresAt,
+    createdAt: s.createdAt?.toISOString() ?? new Date().toISOString(),
+  };
+}
 /**
  * HttpSessionStore uses Provider Adapters to handle different provider behaviors.
  * Trace recording is delegated to TraceRecorder which handles deferred input patterns.
@@ -179,13 +245,29 @@ function ensureNotificationEventId(
  * - Removes stale sessions (inactive for > 1 hour)
  * - Provides cleanup methods for memory pressure situations
  */
-class HttpSessionStore {
+export interface HttpSessionStoreOptions {
+  /** Max serialized bytes of messageHistory per session (default 2 MB). */
+  maxHistoryBytes?: number;
+  /** Max serialized bytes of buffered pending notifications per session (default 2 MB). */
+  maxPendingBytes?: number;
+  /** Max bytes of captured assistant output per session (default 1 MB). */
+  maxAssistantOutputBytes?: number;
+  /** Max number of sessions kept in memory (LRU eviction, skipping active ones). */
+  maxSessions?: number;
+  /** Max sessions hydrated from the database on startup. */
+  hydrateLimit?: number;
+  now?: () => number;
+}
+
+export class HttpSessionStore {
   private sessions = new Map<string, RoutaSessionRecord>();
   private sessionActivities = new Map<string, RoutaSessionActivity>();
   private sseControllers = new Map<string, Controller>();
   private pendingNotifications = new Map<string, SessionUpdateNotification[]>();
   /** Store all notifications per session for history replay */
   private messageHistory = new Map<string, SessionUpdateNotification[]>();
+  /** Running serialized byte count for each session's messageHistory. */
+  private messageHistoryBytes = new Map<string, number>();
   /** TraceRecorder handles all trace recording with provider-specific normalization */
   private traceRecorder = new TraceRecorder();
   /** AgentEventBridge instances per session for semantic event conversion */
@@ -219,11 +301,36 @@ class HttpSessionStore {
 
   // ─── Memory-aware limits ─────────────────────────────────────────────────
   private static readonly MAX_HISTORY_PER_SESSION = 500; // Max messages per session
+  private static readonly MAX_HISTORY_BYTES = 2 * 1024 * 1024; // 2 MB serialized history per session
   private static readonly MAX_PENDING_NOTIFICATIONS = 100; // Max buffered notifications
+  private static readonly MAX_PENDING_BYTES = 2 * 1024 * 1024; // 2 MB buffered notifications
+  private static readonly MAX_ASSISTANT_OUTPUT_BYTES = 1024 * 1024; // 1 MB captured assistant output
+  private static readonly MAX_MEMORY_SESSIONS = 100; // LRU cap for in-memory session records
+  private static readonly MAX_HYDRATED_SESSIONS = 100; // Max sessions loaded from DB on hydrate
   private static readonly STALE_SESSION_MS = 60 * 60 * 1000; // 1 hour
   private static readonly CLEANUP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
   private lastCleanupTime = 0;
   private lastAccessTime = new Map<string, number>();
+  private readonly maxHistoryBytes: number;
+  private readonly maxPendingBytes: number;
+  private readonly maxAssistantOutputBytes: number;
+  private readonly maxSessions: number;
+  private readonly hydrateLimit: number;
+  private readonly now: () => number;
+
+  constructor(options: HttpSessionStoreOptions = {}) {
+    this.maxHistoryBytes = options.maxHistoryBytes
+      ?? readPositiveIntEnv("ROUTA_SESSION_HISTORY_MAX_BYTES", HttpSessionStore.MAX_HISTORY_BYTES);
+    this.maxPendingBytes = options.maxPendingBytes
+      ?? readPositiveIntEnv("ROUTA_SESSION_PENDING_MAX_BYTES", HttpSessionStore.MAX_PENDING_BYTES);
+    this.maxAssistantOutputBytes = options.maxAssistantOutputBytes
+      ?? readPositiveIntEnv("ROUTA_SESSION_ASSISTANT_OUTPUT_MAX_BYTES", HttpSessionStore.MAX_ASSISTANT_OUTPUT_BYTES);
+    this.maxSessions = options.maxSessions
+      ?? readPositiveIntEnv("ROUTA_SESSION_STORE_MAX_SESSIONS", HttpSessionStore.MAX_MEMORY_SESSIONS);
+    this.hydrateLimit = options.hydrateLimit
+      ?? readPositiveIntEnv("ROUTA_SESSION_HYDRATE_LIMIT", HttpSessionStore.MAX_HYDRATED_SESSIONS);
+    this.now = options.now ?? Date.now;
+  }
 
   enterStreamingMode(sessionId: string): void {
     this.streamingSessionIds.add(sessionId);
@@ -241,7 +348,7 @@ class HttpSessionStore {
   }
 
   private updateAccessTime(sessionId: string): void {
-    this.lastAccessTime.set(sessionId, Date.now());
+    this.lastAccessTime.set(sessionId, this.now());
   }
 
   upsertSession(record: RoutaSessionRecord) {
@@ -252,10 +359,12 @@ class HttpSessionStore {
         name: existing.name,
       });
       this.updateAccessTime(record.sessionId);
+      this.enforceSessionCapacity(record.sessionId);
       return;
     }
     this.sessions.set(record.sessionId, record);
     this.updateAccessTime(record.sessionId);
+    this.enforceSessionCapacity(record.sessionId);
     if (!this.sessionActivities.has(record.sessionId)) {
       const createdAt = record.createdAt ?? new Date().toISOString();
       this.sessionActivities.set(record.sessionId, {
@@ -296,24 +405,46 @@ class HttpSessionStore {
   }
 
   getSession(sessionId: string): RoutaSessionRecord | undefined {
-    return this.sessions.get(sessionId);
+    const session = this.sessions.get(sessionId);
+    if (session) {
+      this.updateAccessTime(sessionId);
+    }
+    return session;
+  }
+
+  /**
+   * Resolve a session from memory, falling back to the database on demand.
+   * Hydrated sessions are loaded lazily and inserted into the bounded map.
+   */
+  async getSessionOrLoad(sessionId: string): Promise<RoutaSessionRecord | undefined> {
+    const existing = this.getSession(sessionId);
+    if (existing) return existing;
+
+    const persisted = await loadSessionFromDb(sessionId);
+    if (!persisted) return undefined;
+
+    const record = toRoutaSessionRecord(persisted);
+    this.upsertSession(record);
+    return this.getSession(sessionId) ?? record;
   }
 
   deleteSession(sessionId: string): boolean {
-    // Clean up TraceRecorder buffers for this session
+    // Clean up every per-session map so eviction/sweep never leaves ghost keys.
     this.traceRecorder.cleanupSession(sessionId);
     this.messageHistory.delete(sessionId);
+    this.messageHistoryBytes.delete(sessionId);
     this.sessionActivities.delete(sessionId);
     this.pendingNotifications.delete(sessionId);
     this.sessionAssistantOutput.delete(sessionId);
-    // Clean up AgentEventBridge
     this.agentEventBridges.get(sessionId)?.cleanup();
     this.agentEventBridges.delete(sessionId);
     this.agentEventSubscribers.delete(sessionId);
+    this.notificationInterceptors.delete(sessionId);
     this.sessionTailPublisher.forget(sessionId);
     this.sessionActivityPublisher.forget(sessionId);
-    // Detach SSE if connected
     this.sseControllers.delete(sessionId);
+    this.streamingSessionIds.delete(sessionId);
+    this.lastAccessTime.delete(sessionId);
     return this.sessions.delete(sessionId);
   }
 
@@ -451,9 +582,18 @@ class HttpSessionStore {
    */
   pushNotificationToHistory(sessionId: string, notification: SessionUpdateNotification) {
     ensureNotificationEventId(notification);
+    this.appendHistoryEntry(sessionId, notification);
+  }
+
+  private appendHistoryEntry(sessionId: string, notification: SessionUpdateNotification): void {
     const history = this.messageHistory.get(sessionId) ?? [];
+    let bytes = this.messageHistoryBytes.get(sessionId);
+    if (bytes === undefined) {
+      bytes = history.reduce((sum, entry) => sum + estimateNotificationBytes(entry), 0);
+    }
     history.push(notification);
     this.messageHistory.set(sessionId, history);
+    this.messageHistoryBytes.set(sessionId, bytes + estimateNotificationBytes(notification));
     this.limitHistorySize(sessionId);
   }
 
@@ -469,10 +609,7 @@ class HttpSessionStore {
         content: { type: "text", text: prompt },
       },
     };
-    const history = this.messageHistory.get(sessionId) ?? [];
-    history.push(notification);
-    this.messageHistory.set(sessionId, history);
-    this.limitHistorySize(sessionId);
+    this.appendHistoryEntry(sessionId, notification);
 
     // ── Trace: user_message using Provider Adapter ──
     const sessionRecord = this.sessions.get(sessionId);
@@ -515,10 +652,7 @@ class HttpSessionStore {
 
     if (!isChildAgentNotification) {
       // Only store non-child-agent notifications in history
-      const history = this.messageHistory.get(sessionId) ?? [];
-      history.push(enriched);
-      this.messageHistory.set(sessionId, history);
-      this.limitHistorySize(sessionId); // Apply memory limit
+      this.appendHistoryEntry(sessionId, enriched); // Applies count + byte limits
       void appendSessionNotificationEvent(sessionId, enriched, this.sessions.get(sessionId)?.cwd);
 
       // ── Kanban live tail (push, not poll) ──
@@ -910,30 +1044,71 @@ class HttpSessionStore {
 
   /**
    * Limit message history size for a session.
-   * Removes oldest entries if limit is exceeded.
+   * Enforces both the 500-entry cap and the per-session serialized byte cap,
+   * dropping the oldest entries first and always keeping the newest entry.
    */
   private limitHistorySize(sessionId: string): void {
     const history = this.messageHistory.get(sessionId);
-    if (history && history.length > HttpSessionStore.MAX_HISTORY_PER_SESSION) {
-      const removed = history.length - HttpSessionStore.MAX_HISTORY_PER_SESSION;
-      this.messageHistory.set(sessionId, history.slice(removed));
-      if (removed > 10) {
-        console.log(`[HttpSessionStore] Trimmed ${removed} messages from session ${sessionId}`);
+    if (!history || history.length === 0) {
+      this.messageHistoryBytes.delete(sessionId);
+      return;
+    }
+
+    let start = 0;
+    if (history.length > HttpSessionStore.MAX_HISTORY_PER_SESSION) {
+      start = history.length - HttpSessionStore.MAX_HISTORY_PER_SESSION;
+    }
+
+    let bytes = this.messageHistoryBytes.get(sessionId);
+    if (bytes === undefined) {
+      bytes = history.reduce((sum, entry) => sum + estimateNotificationBytes(entry), 0);
+    }
+    for (let i = 0; i < start; i++) {
+      bytes -= estimateNotificationBytes(history[i]);
+    }
+    while (start < history.length - 1 && bytes > this.maxHistoryBytes) {
+      bytes -= estimateNotificationBytes(history[start]);
+      start++;
+    }
+
+    if (start > 0) {
+      this.messageHistory.set(sessionId, history.slice(start));
+      if (start > 10) {
+        console.log(`[HttpSessionStore] Trimmed ${start} messages from session ${sessionId}`);
       }
     }
+    this.messageHistoryBytes.set(sessionId, Math.max(0, bytes));
   }
 
   /**
-   * Limit pending notifications buffer size.
-   * Removes oldest entries if limit is exceeded.
+   * Limit pending notifications buffer size (count and bytes).
+   * Removes oldest entries while keeping at least the newest one.
    */
   private limitPendingSize(sessionId: string): void {
     const pending = this.pendingNotifications.get(sessionId);
-    if (pending && pending.length > HttpSessionStore.MAX_PENDING_NOTIFICATIONS) {
-      const removed = pending.length - HttpSessionStore.MAX_PENDING_NOTIFICATIONS;
-      this.pendingNotifications.set(sessionId, pending.slice(removed));
-      if (removed > 10) {
-        console.log(`[HttpSessionStore] Trimmed ${removed} pending notifications for session ${sessionId}`);
+    if (!pending || pending.length === 0) return;
+
+    let start = 0;
+    if (pending.length > HttpSessionStore.MAX_PENDING_NOTIFICATIONS) {
+      start = pending.length - HttpSessionStore.MAX_PENDING_NOTIFICATIONS;
+    }
+
+    let bytes = 0;
+    for (const entry of pending) {
+      bytes += estimateNotificationBytes(entry);
+    }
+    for (let i = 0; i < start; i++) {
+      bytes -= estimateNotificationBytes(pending[i]);
+    }
+    while (start < pending.length - 1 && bytes > this.maxPendingBytes) {
+      bytes -= estimateNotificationBytes(pending[start]);
+      start++;
+    }
+
+    if (start > 0) {
+      this.pendingNotifications.set(sessionId, pending.slice(start));
+      if (start > 10) {
+        console.log(`[HttpSessionStore] Trimmed ${start} pending notifications for session ${sessionId}`);
       }
     }
   }
@@ -944,7 +1119,7 @@ class HttpSessionStore {
    * - Limits history and pending notification sizes
    */
   private maybeCleanup(): void {
-    const now = Date.now();
+    const now = this.now();
     if (now - this.lastCleanupTime < HttpSessionStore.CLEANUP_INTERVAL_MS) {
       return;
     }
@@ -963,8 +1138,31 @@ class HttpSessionStore {
    * Called automatically by maybeCleanup() but can also be triggered
    * manually when memory pressure is detected.
    */
+  /**
+   * Evict least-recently-used sessions when the in-memory session map exceeds
+   * its cap. Sessions with an active SSE stream or a running prompt are skipped.
+   */
+  private enforceSessionCapacity(protectedSessionId?: string): void {
+    if (this.sessions.size <= this.maxSessions) return;
+
+    const candidates = Array.from(this.sessions.keys())
+      .filter((sessionId) =>
+        sessionId !== protectedSessionId
+        && !this.sseControllers.has(sessionId)
+        && !this.streamingSessionIds.has(sessionId))
+      .sort((a, b) => (this.lastAccessTime.get(a) ?? 0) - (this.lastAccessTime.get(b) ?? 0));
+
+    for (const sessionId of candidates) {
+      if (this.sessions.size <= this.maxSessions) break;
+      this.deleteSession(sessionId);
+      console.log(
+        `[HttpSessionStore] Evicted LRU session ${sessionId} (max in-memory sessions: ${this.maxSessions})`,
+      );
+    }
+  }
+
   forceCleanup(options?: { aggressive?: boolean }): number {
-    const now = Date.now();
+    const now = this.now();
     const staleThreshold = options?.aggressive
       ? HttpSessionStore.STALE_SESSION_MS / 2 // 30 minutes if aggressive
       : HttpSessionStore.STALE_SESSION_MS; // 1 hour normally
@@ -972,7 +1170,7 @@ class HttpSessionStore {
     let removedCount = 0;
 
     // Remove stale sessions
-    for (const [_sessionId, lastAccess] of this.lastAccessTime.entries()) {
+    for (const [_sessionId, lastAccess] of Array.from(this.lastAccessTime.entries())) {
       const isStale = now - lastAccess > staleThreshold;
       const hasActiveSse = this.sseControllers.has(_sessionId);
       const isStreaming = this.streamingSessionIds.has(_sessionId);
@@ -998,7 +1196,6 @@ class HttpSessionStore {
         }
 
         this.deleteSession(_sessionId);
-        this.lastAccessTime.delete(_sessionId);
         removedCount++;
       }
     }
@@ -1008,6 +1205,9 @@ class HttpSessionStore {
       this.limitHistorySize(sessionId);
       this.limitPendingSize(sessionId);
     }
+
+    // Enforce the in-memory LRU cap as well.
+    this.enforceSessionCapacity();
 
     return removedCount;
   }
@@ -1021,23 +1221,33 @@ class HttpSessionStore {
     activeSseCount: number;
     streamingCount: number;
     totalHistoryMessages: number;
+    totalHistoryBytes: number;
     totalPendingNotifications: number;
+    totalAssistantOutputBytes: number;
     historyBySession: Record<string, number>;
     staleSessionCount: number;
   } {
     const historyBySession: Record<string, number> = {};
     let totalHistoryMessages = 0;
+    let totalHistoryBytes = 0;
     let totalPendingNotifications = 0;
-    const now = Date.now();
+    let totalAssistantOutputBytes = 0;
+    const now = this.now();
     let staleSessionCount = 0;
 
     for (const [sessionId, history] of this.messageHistory.entries()) {
       historyBySession[sessionId] = history.length;
       totalHistoryMessages += history.length;
+      totalHistoryBytes += this.messageHistoryBytes.get(sessionId)
+        ?? history.reduce((sum, entry) => sum + estimateNotificationBytes(entry), 0);
     }
 
     for (const pending of this.pendingNotifications.values()) {
       totalPendingNotifications += pending.length;
+    }
+
+    for (const output of this.sessionAssistantOutput.values()) {
+      totalAssistantOutputBytes += Buffer.byteLength(output, "utf8");
     }
 
     for (const [_sessionId, lastAccess] of this.lastAccessTime.entries()) {
@@ -1051,7 +1261,9 @@ class HttpSessionStore {
       activeSseCount: this.sseControllers.size,
       streamingCount: this.streamingSessionIds.size,
       totalHistoryMessages,
+      totalHistoryBytes,
       totalPendingNotifications,
+      totalAssistantOutputBytes,
       historyBySession,
       staleSessionCount,
     };
@@ -1068,31 +1280,25 @@ class HttpSessionStore {
     if (this.hydrated) return;
     this.hydrated = true;
 
-    const dbSessions = await hydrateSessionsFromDb();
-    for (const s of dbSessions) {
+    const dbSessions = await hydrateSessionsFromDb({ limit: this.hydrateLimit });
+    // Defensively cap even if a caller returns more rows than requested:
+    // keep the newest `hydrateLimit` sessions, inserted oldest-first so the
+    // access timestamps preserve recency order for LRU eviction.
+    const newestFirst = [...dbSessions].sort(
+      (a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0),
+    );
+    const selected = newestFirst.slice(0, this.hydrateLimit).reverse();
+    let hydratedCount = 0;
+    for (const s of selected) {
       if (!this.sessions.has(s.id)) {
-        this.upsertSession({
-          sessionId: s.id,
-          name: s.name,
-          cwd: s.cwd,
-          branch: s.branch,
-          workspaceId: s.workspaceId,
-          routaAgentId: s.routaAgentId,
-          provider: s.provider,
-          role: s.role,
-          modeId: s.modeId,
-          model: s.model,
-          reasoningEffort: s.reasoningEffort,
-          parentSessionId: s.parentSessionId,
-          executionMode: s.executionMode,
-          ownerInstanceId: s.ownerInstanceId,
-          leaseExpiresAt: s.leaseExpiresAt,
-          createdAt: s.createdAt?.toISOString() ?? new Date().toISOString(),
-        });
+        this.upsertSession(toRoutaSessionRecord(s));
+        hydratedCount++;
       }
     }
     if (dbSessions.length > 0) {
-      console.log(`[HttpSessionStore] Hydrated ${dbSessions.length} sessions from database`);
+      console.log(
+        `[HttpSessionStore] Hydrated ${hydratedCount} of ${dbSessions.length} sessions from database (limit: ${this.hydrateLimit})`,
+      );
     }
   }
 
@@ -1202,15 +1408,18 @@ class HttpSessionStore {
 
   private captureAssistantOutput(sessionId: string, content: string, isChunk: boolean): void {
     const current = this.sessionAssistantOutput.get(sessionId) ?? "";
+    let next: string;
     if (isChunk) {
-      this.sessionAssistantOutput.set(sessionId, current + content);
-      return;
-    }
-    if (current.length > 0) {
-      this.sessionAssistantOutput.set(sessionId, `${current}\n${content}`);
+      next = current + content;
+    } else if (current.length > 0) {
+      next = `${current}\n${content}`;
     } else {
-      this.sessionAssistantOutput.set(sessionId, content);
+      next = content;
     }
+    if (Buffer.byteLength(next, "utf8") > this.maxAssistantOutputBytes) {
+      next = truncateUtf8Tail(next, this.maxAssistantOutputBytes);
+    }
+    this.sessionAssistantOutput.set(sessionId, next);
   }
 
   private getSessionAssistantOutput(sessionId: string): string {

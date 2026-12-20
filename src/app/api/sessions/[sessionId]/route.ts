@@ -27,7 +27,10 @@ export async function GET(
   const { sessionId } = await params;
   const store = getHttpSessionStore();
   await store.hydrateFromDb();
-  const session = store.getSession(sessionId);
+  let session = store.getSession(sessionId);
+  if (!session && typeof store.getSessionOrLoad === "function") {
+    session = await store.getSessionOrLoad(sessionId);
+  }
   const persistedSession = session ? null : await loadSessionFromDb(sessionId);
   const localSession = session || persistedSession ? null : await loadSessionFromLocalStorage(sessionId);
   const resolvedSession = session ?? (persistedSession ? {
@@ -123,7 +126,10 @@ export async function PATCH(
 
   const store = getHttpSessionStore();
   await store.hydrateFromDb();
-  const session = store.getSession(sessionId);
+  let session = store.getSession(sessionId);
+  if (!session && typeof store.getSessionOrLoad === "function") {
+    session = await store.getSessionOrLoad(sessionId);
+  }
 
   if (!session) {
     return NextResponse.json(
@@ -164,7 +170,10 @@ export async function DELETE(
   const { sessionId } = await params;
   const store = getHttpSessionStore();
   await store.hydrateFromDb();
-  const session = store.getSession(sessionId);
+  let session = store.getSession(sessionId);
+  if (!session && typeof store.getSessionOrLoad === "function") {
+    session = await store.getSessionOrLoad(sessionId);
+  }
 
   if (!session) {
     return NextResponse.json(

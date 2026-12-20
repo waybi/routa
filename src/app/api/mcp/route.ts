@@ -25,15 +25,27 @@ import { createRoutaMcpServer } from "@/core/mcp/routa-mcp-server";
 import { getGlobalToolMode } from "@/core/mcp/tool-mode-config";
 import type { ToolMode } from "@/core/mcp/routa-mcp-tool-manager";
 import { resolveMcpServerProfile } from "@/core/mcp/mcp-server-profiles";
+import {
+  getMcpSessionRegistry,
+  type McpSessionEntry,
+} from "./mcp-session-registry";
 
 // ─── Session management ────────────────────────────────────────────────
 
-interface McpSession {
+interface CreatedMcpSession {
   transport: WebStandardStreamableHTTPServerTransport;
-  workspaceId: string;
+  entry: McpSessionEntry;
 }
 
-const sessions = new Map<string, McpSession>();
+interface ResolvedMcpSession {
+  transport: WebStandardStreamableHTTPServerTransport;
+  entry: McpSessionEntry;
+  created: boolean;
+}
+
+function getRegistry() {
+  return getMcpSessionRegistry();
+}
 
 function requireWorkspaceId(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -83,24 +95,11 @@ async function createSession(
   acpSessionId?: string,
   toolMode?: ToolMode,
   mcpProfile?: ReturnType<typeof resolveMcpServerProfile>,
-): Promise<WebStandardStreamableHTTPServerTransport> {
+): Promise<CreatedMcpSession> {
   const sessionId = enableStatelessMode
     ? "mcp-stateless"
     : crypto.randomUUID();
-
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: () => sessionId,
-    // Return plain JSON responses instead of SSE streams.
-    // This is critical for compatibility with Claude Code and other MCP clients
-    // that may not send Accept: text/event-stream header (causing 406 errors).
-    enableJsonResponse: true,
-    onsessioninitialized: (sid: string) => {
-      sessions.set(sid, { transport, workspaceId });
-      console.log(
-        `[MCP Route] Session created: ${sid} workspaceId=${workspaceId} (active: ${sessions.size})`,
-      );
-    },
-  });
+  const registry = getRegistry();
 
   const { server } = createRoutaMcpServer({
     workspaceId,
@@ -108,20 +107,57 @@ async function createSession(
     mcpProfile,
     sessionId: acpSessionId,
   });
-  await server.connect(transport);
 
-  // Clean up when session is closed
-  transport.onclose = () => {
-    const sid = transport.sessionId;
-    if (sid) {
-      sessions.delete(sid);
-      console.log(
-        `[MCP Route] Session closed: ${sid} (active: ${sessions.size})`,
-      );
+  let entry: McpSessionEntry | undefined;
+  let transport: WebStandardStreamableHTTPServerTransport | undefined;
+
+  try {
+    transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: () => sessionId,
+      // Return plain JSON responses instead of SSE streams.
+      // This is critical for compatibility with Claude Code and other MCP clients
+      // that may not send Accept: text/event-stream header (causing 406 errors).
+      enableJsonResponse: true,
+      onsessioninitialized: (sid: string) => {
+        if (!entry) return;
+        entry.sessionId = sid;
+        registry.register(entry);
+        console.log(
+          `[MCP Route] Session created: ${sid} workspaceId=${workspaceId} (active: ${registry.size})`,
+        );
+      },
+    });
+
+    entry = {
+      sessionId,
+      workspaceId,
+      transport,
+      server,
+      lastAccessedAt: registry.now(),
+      registered: false,
+      closed: false,
+    };
+
+    // Register the transport close hook BEFORE server.connect(), because
+    // Protocol.connect wraps any existing onclose handler instead of replacing it.
+    transport.onclose = () => {
+      if (entry) registry.handleTransportClosed(entry);
+    };
+
+    await server.connect(transport);
+    return { transport, entry };
+  } catch (error) {
+    if (entry) {
+      await registry.discard(entry, "create_failed");
+    } else {
+      const failedTransport = transport;
+      await Promise.allSettled([
+        Promise.resolve().then(() => failedTransport?.close()),
+        Promise.resolve().then(() => server.close()),
+      ]);
     }
-  };
-
-  return transport;
+    throw error;
+  }
 }
 
 function resolveToolMode(request: NextRequest): ToolMode | undefined {
@@ -143,12 +179,13 @@ function resolveProfile(request: NextRequest) {
  */
 async function getOrCreateSession(
   request: NextRequest,
-): Promise<WebStandardStreamableHTTPServerTransport | Response> {
+): Promise<ResolvedMcpSession | Response> {
   const sessionId = request.headers.get("mcp-session-id");
-  const existing = sessionId ? sessions.get(sessionId) : undefined;
-
-  if (existing) {
-    return existing.transport;
+  if (sessionId) {
+    const existing = getRegistry().get(sessionId);
+    if (existing) {
+      return { transport: existing.transport, entry: existing, created: false };
+    }
   }
 
   const workspaceId = resolveWorkspaceId(request);
@@ -164,7 +201,8 @@ async function getOrCreateSession(
   const mcpProfile = resolveProfile(request);
 
   // New session needed (initialize request)
-  return createSession(workspaceId, false, acpSessionId, toolMode, mcpProfile);
+  const created = await createSession(workspaceId, false, acpSessionId, toolMode, mcpProfile);
+  return { ...created, created: true };
 }
 
 /**
@@ -249,14 +287,29 @@ export async function POST(request: NextRequest) {
       "text/event-stream",
     );
 
-    const transport = await getOrCreateSession(patchedRequest);
-    if (transport instanceof Response) {
-      return transport;
+    const resolvedSession = await getOrCreateSession(patchedRequest);
+    if (resolvedSession instanceof Response) {
+      return resolvedSession;
     }
-    const response = await transport.handleRequest(patchedRequest);
+    const {
+      transport,
+      entry: sessionEntry,
+      created,
+    } = resolvedSession;
+    const registry = getRegistry();
+
+    let response: Response;
+    try {
+      response = await transport.handleRequest(patchedRequest);
+    } catch (error) {
+      if (created) {
+        await registry.discard(sessionEntry, "request_error");
+      }
+      throw error;
+    }
 
     // Check if the SDK returned "Server not initialized" error
-    // For non-initialize methods, auto-initialize a new session and retry
+    // For non-initialize methods, auto-initialize the session and retry
     if (response.status === 400) {
       const responseClone = response.clone();
       try {
@@ -274,13 +327,16 @@ export async function POST(request: NextRequest) {
             try {
               const wsId = resolveWorkspaceId(request);
               if (!wsId) {
+                if (created) {
+                  await registry.discard(sessionEntry, "missing_workspace");
+                }
                 return missingWorkspaceResponse(requestBody?.id ?? null);
               }
-              const toolMode = resolveToolMode(request);
-              const mcpProfile = resolveProfile(request);
 
-              // Create a fresh session and send an initialize request to it
-              const freshTransport = await createSession(wsId, false, undefined, toolMode, mcpProfile);
+              // Reuse the transport/server pair already created for this request
+              // instead of creating a second pair and leaking the first one.
+              const freshTransport = transport;
+              const freshEntry = sessionEntry;
               const initBody = JSON.stringify({
                 jsonrpc: "2.0",
                 id: `auto-init-${Date.now()}`,
@@ -355,10 +411,18 @@ export async function POST(request: NextRequest) {
                   }),
                 );
               }
+
+              // Initialization failed: release the created transport/server pair.
+              await registry.discard(freshEntry, "auto_init_failed");
             } catch (autoInitErr) {
               console.error("[MCP Route] Auto-initialization failed:", autoInitErr);
+              await registry.discard(sessionEntry, "auto_init_failed");
               // Fall through to return the original error
             }
+          }
+
+          if (created && !sessionEntry.registered) {
+            await registry.discard(sessionEntry, "uninitialized");
           }
 
           console.log(
@@ -388,6 +452,11 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    // Never leave an unregistered transport/server pair behind.
+    if (created && !sessionEntry.registered) {
+      await registry.discard(sessionEntry, "uninitialized");
+    }
+
     console.log(
       `[MCP Route] Response: ${response.status} ${response.headers.get("content-type")}`,
     );
@@ -411,7 +480,7 @@ export async function POST(request: NextRequest) {
 export async function GET(request: NextRequest) {
   try {
     const sessionId = request.headers.get("mcp-session-id");
-    const session = sessionId ? sessions.get(sessionId) : undefined;
+    const session = sessionId ? getRegistry().get(sessionId) : undefined;
 
     if (!session) {
       return Response.json(
@@ -439,14 +508,20 @@ export async function GET(request: NextRequest) {
 export async function DELETE(request: NextRequest) {
   try {
     const sessionId = request.headers.get("mcp-session-id");
-    const session = sessionId ? sessions.get(sessionId) : undefined;
+    const session = sessionId ? getRegistry().get(sessionId) : undefined;
 
     if (!session) {
       return new Response("Session not found", { status: 404 });
     }
 
-    const response = await session.transport.handleRequest(request);
-    return withCorsHeaders(response);
+    try {
+      const response = await session.transport.handleRequest(request);
+      return withCorsHeaders(response);
+    } finally {
+      // Explicitly close both transport and server and drop the map entry,
+      // even if the transport already fired onclose during handleRequest.
+      await getRegistry().discard(session, "delete");
+    }
   } catch (error) {
     console.error("[MCP Route] DELETE error:", error);
     return new Response("Internal Server Error", { status: 500 });

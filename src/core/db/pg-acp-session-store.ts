@@ -82,6 +82,71 @@ export class PgAcpSessionStore implements AcpSessionStore {
     return rows.map(this.toModel);
   }
 
+  /**
+   * List recent session metadata without loading messageHistory payloads.
+   * Used by startup hydration to avoid materializing every historical session.
+   */
+  async listMetadata(limit?: number): Promise<Array<{
+    id: string;
+    name?: string;
+    cwd: string;
+    branch?: string;
+    workspaceId: string;
+    routaAgentId?: string;
+    provider?: string;
+    role?: string;
+    modeId?: string;
+    model?: string;
+    reasoningEffort?: string;
+    parentSessionId?: string;
+    specialistId?: string;
+    executionMode?: "embedded" | "runner";
+    ownerInstanceId?: string;
+    leaseExpiresAt?: string;
+    createdAt: Date | null;
+  }>> {
+    const base = this.db
+      .select({
+        id: acpSessions.id,
+        name: acpSessions.name,
+        cwd: acpSessions.cwd,
+        branch: acpSessions.branch,
+        workspaceId: acpSessions.workspaceId,
+        routaAgentId: acpSessions.routaAgentId,
+        provider: acpSessions.provider,
+        role: acpSessions.role,
+        modeId: acpSessions.modeId,
+        model: acpSessions.model,
+        reasoningEffort: acpSessions.reasoningEffort,
+        parentSessionId: acpSessions.parentSessionId,
+        specialistId: acpSessions.specialistId,
+        executionMode: acpSessions.executionMode,
+        ownerInstanceId: acpSessions.ownerInstanceId,
+        leaseExpiresAt: acpSessions.leaseExpiresAt,
+        createdAt: acpSessions.createdAt,
+      })
+      .from(acpSessions)
+      .orderBy(desc(acpSessions.createdAt));
+    const rows = limit && limit > 0 ? await base.limit(limit) : await base;
+    return rows.map((row) => ({
+      ...row,
+      name: row.name ?? undefined,
+      branch: row.branch ?? undefined,
+      routaAgentId: row.routaAgentId ?? undefined,
+      provider: row.provider ?? undefined,
+      role: row.role ?? undefined,
+      modeId: row.modeId ?? undefined,
+      model: row.model ?? undefined,
+      reasoningEffort: row.reasoningEffort ?? undefined,
+      parentSessionId: row.parentSessionId ?? undefined,
+      specialistId: row.specialistId ?? undefined,
+      executionMode: (row.executionMode ?? undefined) as "embedded" | "runner" | undefined,
+      ownerInstanceId: row.ownerInstanceId ?? undefined,
+      leaseExpiresAt: row.leaseExpiresAt ? row.leaseExpiresAt.toISOString() : undefined,
+      createdAt: row.createdAt ?? null,
+    }));
+  }
+
   async delete(sessionId: string): Promise<void> {
     await this.db.delete(acpSessions).where(eq(acpSessions.id, sessionId));
   }
